@@ -274,6 +274,10 @@ final class AppState {
             if surface.isExpanded {
                 refreshClaudeUsageIfStale()
                 claudeQuota.noteExpanded()
+                if antigravityQuotaEnabledProvider(),
+                   quotaAgent == .antigravity || collapsedQuotaAgent == .antigravity {
+                    Task { await self.refreshAntigravityQuota() }
+                }
             } else {
                 claudeQuota.noteCollapsed()
             }
@@ -406,26 +410,108 @@ final class AppState {
     var antigravityQuotaReadFailed = false
     var antigravityQuotaNotRunning = false
     @ObservationIgnored private var antigravityQuotaScanInFlight = false
+    @ObservationIgnored private var lastAntigravityQuotaFetchAt: Date?
+    @ObservationIgnored private var antigravityQuotaPendingRefresh = false
+    @ObservationIgnored nonisolated(unsafe) private var antigravityQuotaDeferredTask: Task<Void, Never>?
+    @ObservationIgnored var antigravityQuotaCooldown: TimeInterval = 300
+    @ObservationIgnored var antigravityQuotaNow: () -> Date = Date.init
+    @ObservationIgnored var antigravityQuotaLoader: @Sendable () async -> AntigravityQuotaFetch = {
+        await AntigravityQuotaLoader.load()
+    }
+    @ObservationIgnored var antigravityQuotaEnabledProvider: () -> Bool = {
+        UserDefaults.standard.bool(forKey: SettingsKey.showAntigravityQuota)
+    }
+
+    func cancelPendingAntigravityQuotaRefresh() {
+        antigravityQuotaPendingRefresh = false
+        antigravityQuotaDeferredTask?.cancel()
+        antigravityQuotaDeferredTask = nil
+    }
+
+    private func shouldRunDeferredAntigravityQuotaRefresh() -> Bool {
+        antigravityQuotaEnabledProvider()
+            && (quotaAgent == .antigravity || collapsedQuotaAgent == .antigravity)
+    }
+
+    private func scheduleDeferredAntigravityQuotaRefresh(after delay: TimeInterval) {
+        guard antigravityQuotaDeferredTask == nil, antigravityQuotaEnabledProvider() else { return }
+        let sleepSeconds = max(0, delay)
+        antigravityQuotaDeferredTask = Task { [weak self] in
+            if sleepSeconds > 0 {
+                let ns = UInt64(ceil(sleepSeconds * 1_000_000_000))
+                try? await Task.sleep(nanoseconds: ns)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.antigravityQuotaDeferredTask = nil
+            guard self.antigravityQuotaPendingRefresh,
+                  self.shouldRunDeferredAntigravityQuotaRefresh() else {
+                self.antigravityQuotaPendingRefresh = false
+                return
+            }
+            await self.refreshAntigravityQuota()
+        }
+    }
+
+    private func scheduleDeferredAntigravityQuotaRefreshIfNeeded() {
+        guard antigravityQuotaPendingRefresh else { return }
+        guard shouldRunDeferredAntigravityQuotaRefresh() else {
+            cancelPendingAntigravityQuotaRefresh()
+            return
+        }
+        let remaining: TimeInterval
+        if let lastFetch = lastAntigravityQuotaFetchAt {
+            remaining = max(0, antigravityQuotaCooldown - antigravityQuotaNow().timeIntervalSince(lastFetch))
+        } else {
+            remaining = 0
+        }
+        scheduleDeferredAntigravityQuotaRefresh(after: remaining)
+    }
 
     func refreshAntigravityQuota() async {
-        guard !RuntimeEnvironment.isIsolated, !antigravityQuotaScanInFlight else { return }
+        guard !RuntimeEnvironment.isIsolated else { return }
+        guard antigravityQuotaEnabledProvider() else {
+            cancelPendingAntigravityQuotaRefresh()
+            return
+        }
+        if antigravityQuotaScanInFlight {
+            antigravityQuotaPendingRefresh = true
+            return
+        }
+        let now = antigravityQuotaNow()
+        if let lastFetch = lastAntigravityQuotaFetchAt {
+            let remaining = antigravityQuotaCooldown - now.timeIntervalSince(lastFetch)
+            if remaining > 0 {
+                antigravityQuotaPendingRefresh = true
+                scheduleDeferredAntigravityQuotaRefresh(after: remaining)
+                return
+            }
+        }
+        cancelPendingAntigravityQuotaRefresh()
+        lastAntigravityQuotaFetchAt = now
         antigravityQuotaScanInFlight = true
+        let loader = antigravityQuotaLoader
         let result = await Task.detached(priority: .utility) {
-            await AntigravityQuotaLoader.load()
+            await loader()
         }.value
+        antigravityQuotaScanInFlight = false
+        guard antigravityQuotaEnabledProvider() else {
+            cancelPendingAntigravityQuotaRefresh()
+            return
+        }
         switch result {
         case .snapshot(let snapshot):
             antigravityQuota = snapshot
             antigravityQuotaReadFailed = false
             antigravityQuotaNotRunning = false
         case .notRunning:
+            antigravityQuota = nil
             antigravityQuotaNotRunning = true
             antigravityQuotaReadFailed = false
         case .failed:
             antigravityQuotaReadFailed = true
             antigravityQuotaNotRunning = false
         }
-        antigravityQuotaScanInFlight = false
+        scheduleDeferredAntigravityQuotaRefreshIfNeeded()
     }
     /// Subscription rate limits (5h / weekly) from Anthropic — opt-in, network.
     let claudeQuota = ClaudeQuotaMonitor()
@@ -1909,6 +1995,15 @@ final class AppState {
         if normalizedEventName == "Stop",
            let s = sessions[sessionId], s.isClaude, s.isRemote != true {
             claudeQuota.noteStop()
+        }
+        // A finished local Antigravity turn may have moved plan usage — refresh
+        // on demand subject to the 5-minute cooldown instead of background polling.
+        if normalizedEventName == "Stop",
+           let s = sessions[sessionId],
+           QuotaAgentSelection.agent(for: s) == .antigravity,
+           s.isRemote != true,
+           antigravityQuotaEnabledProvider() {
+            Task { await self.refreshAntigravityQuota() }
         }
 
         // Backfill model after metadata extraction. Hooks are inconsistent across providers,
@@ -4921,6 +5016,7 @@ final class AppState {
         cursorSubagentIndexTask?.cancel()
         cursorSubagentIndexTask = nil
         cancelCursorSubagentIndexRecheck()
+        cancelPendingAntigravityQuotaRefresh()
         processMonitor.stopAll()
     }
 
@@ -4934,6 +5030,7 @@ final class AppState {
         cursorSubagentIndexTask?.cancel()
         cursorSubagentIndexRecheck?.cancel()
         codexAppServerReconnectTask?.cancel()
+        antigravityQuotaDeferredTask?.cancel()
     }
 
     /// Invalidates main-run-loop Timers in one main-queue hop. Safe from any

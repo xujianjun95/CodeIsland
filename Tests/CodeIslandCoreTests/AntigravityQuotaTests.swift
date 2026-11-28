@@ -2,156 +2,6 @@ import XCTest
 @testable import CodeIslandCore
 
 final class AntigravityQuotaTests: XCTestCase {
-    func testParseProcessesFiltersAntigravityAndExtractsFlags() {
-        let ps = """
-          101 /Applications/Windsurf.app/Contents/Resources/language_server_macos_arm --csrf_token windsurf-tok
-          202 /Applications/Antigravity.app/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm --app_data_dir antigravity --csrf_token agy-secret-123 --extension_server_port 54321
-          303 /Users/test/.antigravity/language_server_macos_x64 --csrf_token=tok_eq_456 --extension_server_port=60000
-          350 /Applications/Antigravity.app/Contents/Resources/bin/language_server --csrf_token agy2-token-789
-          404 /Applications/Antigravity.app/Contents/MacOS/Antigravity
-        """
-        let processes = AntigravityQuotaLoader.parseProcesses(ps)
-        XCTAssertEqual(processes.count, 3)
-        XCTAssertEqual(processes[0], .init(pid: 202, csrfToken: "agy-secret-123", extensionServerPort: 54321))
-        XCTAssertEqual(processes[1], .init(pid: 303, csrfToken: "tok_eq_456", extensionServerPort: 60000))
-        XCTAssertEqual(processes[2], .init(pid: 350, csrfToken: "agy2-token-789", extensionServerPort: nil))
-    }
-
-    func testParseListeningPortsAndOrdering() {
-        let lsof = """
-        COMMAND     PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME
-        language_s  202 user   10u  IPv4 0x1234      0t0  TCP 127.0.0.1:54321 (LISTEN)
-        language_s  202 user   11u  IPv4 0x1235      0t0  TCP 127.0.0.1:54322 (LISTEN)
-        language_s  202 user   12u  IPv6 0x1236      0t0  TCP [::1]:54322 (LISTEN)
-        language_s  202 user   13u  IPv4 0x1237      0t0  TCP 192.168.1.5:9999 (LISTEN)
-        language_s  202 user   14u  IPv4 0x1238      0t0  TCP *:54323 (LISTEN)
-        """
-        let ports = AntigravityQuotaLoader.parseListeningPorts(lsof)
-        XCTAssertEqual(ports, [54321, 54322, 54323])
-
-        let ordered = AntigravityQuotaLoader.orderedCandidatePorts(listening: ports, extensionServerPort: 54321)
-        XCTAssertEqual(ordered, [54322, 54323, 54321])
-    }
-
-    func testParseQuotaSummaryPrefersGeminiAndSortsShortWindowFirst() {
-        let json = """
-        {
-          "groups": [
-            {
-              "displayName": "Claude and GPT models",
-              "buckets": [
-                {
-                  "bucketId": "3p-5h",
-                  "window": "5h",
-                  "remainingFraction": 0.9,
-                  "resetTime": "2026-10-21T15:16:05Z"
-                }
-              ]
-            },
-            {
-              "displayName": "Gemini Models",
-              "buckets": [
-                {
-                  "bucketId": "gemini-weekly",
-                  "window": "weekly",
-                  "remainingFraction": 0.96,
-                  "resetTime": "2026-10-28T08:29:53Z"
-                },
-                {
-                  "bucketId": "gemini-5h",
-                  "window": "5h",
-                  "remainingFraction": 0.85,
-                  "resetTime": "2026-10-21T13:29:53Z"
-                }
-              ]
-            }
-          ]
-        }
-        """
-        let now = Date(timeIntervalSince1970: 1_792_500_000)
-        let snapshot = AntigravityQuotaLoader.parseQuotaSummary(Data(json.utf8), capturedAt: now)
-        XCTAssertNotNil(snapshot)
-        XCTAssertEqual(snapshot?.capturedAt, now)
-        XCTAssertEqual(snapshot?.primaryGroup.name, "Gemini Models")
-        XCTAssertEqual(snapshot?.primaryGroup.windows.count, 2)
-        XCTAssertEqual(snapshot?.primaryGroup.windows[0].label, "5h")
-        XCTAssertEqual(snapshot?.primaryGroup.windows[0].usedPercent ?? -1, 15.0, accuracy: 0.001)
-        XCTAssertNotNil(snapshot?.primaryGroup.windows[0].resetsAt)
-        XCTAssertEqual(snapshot?.primaryGroup.windows[1].label, "weekly")
-        XCTAssertEqual(snapshot?.primaryGroup.windows[1].usedPercent ?? -1, 4.0, accuracy: 0.001)
-        XCTAssertEqual(snapshot?.groups.count, 2)
-    }
-
-    func testParseUserStatusFallbackHandlesExhaustedAndPlanName() {
-        let json = """
-        {
-          "userStatus": {
-            "planStatus": {
-              "planInfo": {
-                "planDisplayName": "Google AI Ultra"
-              }
-            },
-            "cascadeModelConfigData": {
-              "clientModelConfigs": [
-                {
-                  "label": "Gemini 3 Pro (High)",
-                  "modelOrAlias": { "model": "MODEL_GEMINI_PRO" },
-                  "quotaInfo": {
-                    "remainingFraction": 0.4,
-                    "resetTime": "2026-10-21T18:00:00Z"
-                  }
-                },
-                {
-                  "label": "Gemini 3 Flash",
-                  "modelOrAlias": { "model": "MODEL_GEMINI_FLASH" },
-                  "quotaInfo": {
-                    "resetTime": "2026-10-21T19:00:00Z"
-                  }
-                },
-                {
-                  "label": "Claude Sonnet",
-                  "modelOrAlias": { "model": "MODEL_CLAUDE" },
-                  "quotaInfo": {
-                    "remainingFraction": 0.75,
-                    "resetTime": "2026-10-21T20:00:00Z"
-                  }
-                }
-              ]
-            }
-          }
-        }
-        """
-        let snapshot = AntigravityQuotaLoader.parseUserStatus(Data(json.utf8))
-        XCTAssertNotNil(snapshot)
-        XCTAssertEqual(snapshot?.planName, "Google AI Ultra")
-        XCTAssertEqual(snapshot?.primaryGroup.name, "Gemini Models")
-        XCTAssertEqual(snapshot?.primaryGroup.windows.count, 1)
-        // Exhausted model (omitted remainingFraction with resetTime) reports 100% used and surfaces first
-        XCTAssertEqual(snapshot?.primaryGroup.windows[0].usedPercent ?? -1, 100.0, accuracy: 0.001)
-        XCTAssertEqual(snapshot?.groups.count, 2)
-    }
-
-    func testParseCommandModelConfigsFallback() {
-        let json = """
-        {
-          "clientModelConfigs": [
-            {
-              "label": "Claude Opus",
-              "modelOrAlias": { "model": "MODEL_CLAUDE_OPUS" },
-              "quotaInfo": {
-                "remainingFraction": 0.2,
-                "resetTime": "2026-10-21T20:00:00Z"
-              }
-            }
-          ]
-        }
-        """
-        let snapshot = AntigravityQuotaLoader.parseUserStatus(Data(json.utf8))
-        XCTAssertNotNil(snapshot)
-        XCTAssertEqual(snapshot?.primaryGroup.name, "Claude and GPT models")
-        XCTAssertEqual(snapshot?.primaryGroup.windows.first?.usedPercent ?? -1, 80.0, accuracy: 0.001)
-    }
-
     func testParseCLIUsageOutputMatchesAgyJSON() {
         let json = """
         {
@@ -232,6 +82,26 @@ final class AntigravityQuotaTests: XCTestCase {
         XCTAssertEqual(snapshot?.groups.count, 3)
     }
 
+    func testLoadReturnsNotRunningWhenAGYMissing() async {
+        let result = await AntigravityQuotaLoader.load(
+            agyExecutable: nil,
+            findExecutable: { nil },
+            runCLI: { _, _ in
+                XCTFail("Should not invoke CLI when agy is not installed")
+                return nil
+            }
+        )
+        XCTAssertEqual(result, .notRunning)
+    }
+
+    func testLoadReturnsFailedWhenCLIFailsWithoutFallback() async {
+        let result = await AntigravityQuotaLoader.load(
+            agyExecutable: "/usr/local/bin/agy",
+            runCLI: { _, _ in nil }
+        )
+        XCTAssertEqual(result, .failed)
+    }
+
     func testFindAGYExecutableChecksHomeLocalBinFirst() {
         let found = AntigravityQuotaLoader.findAGYExecutable(
             homeDirectory: "/Users/demo",
@@ -304,5 +174,59 @@ final class AntigravityQuotaTests: XCTestCase {
             ]
         )
         XCTAssertEqual(tied.lowestRemainingWindow()?.id, "3p-5h")
+    }
+
+    func testRunCommandTimesOutTerminatesProcessAndRecovers() {
+        let start = Date()
+        let timedOut = AntigravityQuotaLoader.runCommand("/bin/sleep", arguments: ["30"], timeout: 0.2)
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertNil(timedOut)
+        XCTAssertLessThan(elapsed, 2.0, "Hanging subprocess must time out promptly instead of blocking")
+
+        let recovered = AntigravityQuotaLoader.runCommand("/bin/echo", arguments: ["ok"], timeout: 2.0)
+        XCTAssertEqual(recovered?.trimmingCharacters(in: .whitespacesAndNewlines), "ok")
+    }
+
+    func testLoadTimesOutOnHangingExecutableAndSubsequentQueryRecovers() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("AntigravityQuotaTimeout-\(UUID().uuidString)")
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let hangingScript = tempDir.appendingPathComponent("fake-agy-hang")
+        try "#!/bin/sh\nexec /bin/sleep 30\n".write(to: hangingScript, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hangingScript.path)
+
+        let start = Date()
+        let hungResult = await AntigravityQuotaLoader.load(
+            agyExecutable: hangingScript.path,
+            commandTimeout: 0.25
+        )
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertEqual(hungResult, .failed)
+        XCTAssertLessThan(elapsed, 2.0, "Hanging agy CLI must return .failed promptly after hard timeout")
+
+        let healthyScript = tempDir.appendingPathComponent("fake-agy-ok")
+        let healthyBody = """
+        #!/bin/sh
+        cat <<'EOF'
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.85}]}]}}}
+        EOF
+        """
+        try healthyBody.write(to: healthyScript, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: healthyScript.path)
+
+        let recovered = await AntigravityQuotaLoader.load(
+            agyExecutable: healthyScript.path,
+            commandTimeout: 2.0
+        )
+        guard case .snapshot(let snapshot) = recovered else {
+            XCTFail("Expected subsequent healthy query to recover, got \(recovered)")
+            return
+        }
+        XCTAssertEqual(snapshot.primaryGroup.name, "Gemini Models")
+        XCTAssertEqual(snapshot.primaryGroup.windows.first?.remainingPercent ?? -1, 85, accuracy: 0.01)
     }
 }

@@ -123,39 +123,27 @@ public enum AntigravityQuotaFetch: Equatable, Sendable {
     case failed
 }
 
-/// Reads quota windows from the local Google Antigravity language server over loopback Connect-RPC.
-/// Only talks to `127.0.0.1` using the running language server's CSRF token; never refreshes or logs credentials.
+/// Reads quota windows strictly via the official `agy` CLI (`agy -p "/usage" --output-format json`).
+/// Never inspects local daemon processes, refreshes credentials, or contacts Google APIs directly.
 public enum AntigravityQuotaLoader {
-    public struct ServerProcess: Equatable, Sendable {
-        public let pid: Int32
-        public let csrfToken: String
-        public let extensionServerPort: Int?
+    public static let defaultCommandTimeout: TimeInterval = 20
 
-        public init(pid: Int32, csrfToken: String, extensionServerPort: Int?) {
-            self.pid = pid
-            self.csrfToken = csrfToken
-            self.extensionServerPort = extensionServerPort
+    public static func load(
+        agyExecutable: String? = nil,
+        findExecutable: (() -> String?)? = nil,
+        runCLI: ((String, [String]) -> String?)? = nil,
+        commandTimeout: TimeInterval = defaultCommandTimeout
+    ) async -> AntigravityQuotaFetch {
+        let locate = findExecutable ?? { findAGYExecutable() }
+        guard let executable = agyExecutable ?? locate() else {
+            return .notRunning
         }
-    }
-
-    private static let summaryPath = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
-    private static let userStatusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
-    private static let commandModelsPath = "/exa.language_server_pb.LanguageServerService/GetCommandModelConfigs"
-
-    public static func load(agyExecutable: String? = nil) async -> AntigravityQuotaFetch {
-        if let executable = agyExecutable ?? findAGYExecutable() {
-            if let output = runCommand(executable, arguments: ["-p", "/usage", "--output-format", "json"]),
-               let snapshot = parseCLIUsage(Data(output.utf8)) {
-                return .snapshot(snapshot)
-            }
-            // Fall through to legacy local language_server probe in case CLI failed while older IDE is running.
-            let legacy = await loadFromLocalLanguageServer()
-            if case .snapshot = legacy {
-                return legacy
-            }
+        let invoke = runCLI ?? { runCommand($0, arguments: $1, timeout: commandTimeout) }
+        guard let output = invoke(executable, ["-p", "/usage", "--output-format", "json"]),
+              let snapshot = parseCLIUsage(Data(output.utf8)) else {
             return .failed
         }
-        return await loadFromLocalLanguageServer()
+        return .snapshot(snapshot)
     }
 
     public static func findAGYExecutable(
@@ -179,38 +167,6 @@ public enum AntigravityQuotaLoader {
         return candidates.first(where: isExecutable)
     }
 
-    private static func loadFromLocalLanguageServer() async -> AntigravityQuotaFetch {
-        guard let psOutput = runCommand("/bin/ps", arguments: ["-ax", "-o", "pid=,command="]) else {
-            return .failed
-        }
-        let processes = parseProcesses(psOutput)
-        guard !processes.isEmpty else { return .notRunning }
-
-        let delegate = LoopbackTrustDelegate()
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 5
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
-        for process in processes {
-            let lsofOutput = runCommand(
-                "/usr/sbin/lsof",
-                arguments: ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(process.pid)]
-            ) ?? ""
-            let ports = orderedCandidatePorts(
-                listening: parseListeningPorts(lsofOutput),
-                extensionServerPort: process.extensionServerPort
-            )
-            for port in ports {
-                if let snapshot = await probe(port: port, csrfToken: process.csrfToken, session: session) {
-                    return .snapshot(snapshot)
-                }
-            }
-        }
-        return .failed
-    }
-
     /// Parses `agy -p "/usage" --output-format json` output.
     public static func parseCLIUsage(_ data: Data, capturedAt: Date = Date()) -> AntigravityQuotaSnapshot? {
         guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
@@ -224,72 +180,7 @@ public enum AntigravityQuotaLoader {
         return parseGroupsContainer(object, capturedAt: capturedAt)
     }
 
-    /// Parses `ps -ax -o pid=,command=` lines to locate running Antigravity language server instances.
-    public static func parseProcesses(_ psOutput: String) -> [ServerProcess] {
-        var found: [ServerProcess] = []
-        for rawLine in psOutput.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            guard let firstSpace = line.firstIndex(where: \.isWhitespace) else { continue }
-            let pidString = String(line[..<firstSpace])
-            guard let pid = Int32(pidString) else { continue }
-            let command = String(line[firstSpace...]).trimmingCharacters(in: .whitespaces)
-            let lowered = command.lowercased()
-            guard lowered.contains("language_server"), lowered.contains("antigravity") else { continue }
-            guard let csrfToken = extractFlag("--csrf_token", from: command), !csrfToken.isEmpty else { continue }
-            let extPort = extractFlag("--extension_server_port", from: command).flatMap(Int.init)
-            found.append(ServerProcess(pid: pid, csrfToken: csrfToken, extensionServerPort: extPort))
-        }
-        return found
-    }
-
-    /// Parses `lsof -nP -iTCP -sTCP:LISTEN` output for local listening TCP ports.
-    public static func parseListeningPorts(_ lsofOutput: String) -> [Int] {
-        var ports: [Int] = []
-        var seen = Set<Int>()
-        for rawLine in lsofOutput.split(whereSeparator: \.isNewline) {
-            let line = String(rawLine)
-            guard line.contains("(LISTEN)") else { continue }
-            // Match `127.0.0.1:12345`, `*:12345`, `[::1]:12345`, or `localhost:12345`
-            let tokens = line.split(whereSeparator: \.isWhitespace)
-            for token in tokens {
-                let text = String(token)
-                guard text.contains(":"),
-                      text.hasPrefix("127.0.0.1:") || text.hasPrefix("*:") || text.hasPrefix("[::1]:") || text.hasPrefix("localhost:") else {
-                    continue
-                }
-                guard let colon = text.lastIndex(of: ":") else { continue }
-                let portText = String(text[text.index(after: colon)...])
-                if let port = Int(portText), port > 0, port <= 65535, seen.insert(port).inserted {
-                    ports.append(port)
-                }
-            }
-        }
-        return ports
-    }
-
-    /// Prefer non-extension ports first (Connect-RPC typically binds its own port), keeping extension port as fallback.
-    public static func orderedCandidatePorts(listening: [Int], extensionServerPort: Int?) -> [Int] {
-        var primary: [Int] = []
-        var fallback: [Int] = []
-        for port in listening {
-            if port == extensionServerPort {
-                fallback.append(port)
-            } else {
-                primary.append(port)
-            }
-        }
-        if let ext = extensionServerPort, !listening.contains(ext), ext > 0, ext <= 65535 {
-            fallback.append(ext)
-        }
-        return primary + fallback
-    }
-
-    /// Parses `RetrieveUserQuotaSummary` JSON responses.
-    public static func parseQuotaSummary(_ data: Data, capturedAt: Date = Date()) -> AntigravityQuotaSnapshot? {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        return parseGroupsContainer(object, capturedAt: capturedAt)
-    }
+    // MARK: - Private helpers
 
     private static func parseGroupsContainer(_ object: [String: Any], capturedAt: Date) -> AntigravityQuotaSnapshot? {
         guard let rawGroups = object["groups"] as? [[String: Any]], !rawGroups.isEmpty else { return nil }
@@ -324,181 +215,111 @@ public enum AntigravityQuotaLoader {
         )
     }
 
-    /// Parses `GetUserStatus` or `GetCommandModelConfigs` JSON responses as a fallback.
-    public static func parseUserStatus(_ data: Data, capturedAt: Date = Date()) -> AntigravityQuotaSnapshot? {
-        guard let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
-        let userStatus = object["userStatus"] as? [String: Any]
-        let planInfo = (userStatus?["planStatus"] as? [String: Any])?["planInfo"] as? [String: Any]
-        let planName = nonEmpty(planInfo?["planDisplayName"] as? String)
-            ?? nonEmpty(planInfo?["planName"] as? String)
+    private final class CommandOutputBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        private var closed = false
+        private var eofSignaled = false
 
-        let modelConfigs: [[String: Any]]?
-        if let cascade = userStatus?["cascadeModelConfigData"] as? [String: Any],
-           let configs = cascade["clientModelConfigs"] as? [[String: Any]] {
-            modelConfigs = configs
-        } else if let configs = object["clientModelConfigs"] as? [[String: Any]] {
-            modelConfigs = configs
-        } else {
-            modelConfigs = nil
-        }
-        guard let modelConfigs, !modelConfigs.isEmpty else { return nil }
-
-        var byGroup: [String: [AntigravityQuotaWindow]] = [:]
-        var groupOrder: [String] = []
-        var seenWindowKey = Set<String>()
-
-        for config in modelConfigs {
-            guard let quotaInfo = config["quotaInfo"] as? [String: Any] else { continue }
-            let remaining = number(quotaInfo["remainingFraction"] ?? quotaInfo["remaining_fraction"])
-            let reset = parseResetDate(quotaInfo["resetTime"] ?? quotaInfo["reset_time"])
-            let used: Double
-            if let remaining, remaining.isFinite {
-                used = clampPercent((1.0 - remaining) * 100.0)
-            } else if reset != nil {
-                // Antigravity omits remainingFraction when a bucket is completely exhausted.
-                used = 100.0
-            } else {
-                continue
-            }
-
-            let label = nonEmpty(config["label"] as? String)
-                ?? nonEmpty((config["modelOrAlias"] as? [String: Any])?["model"] as? String)
-                ?? "Model"
-            let modelId = nonEmpty((config["modelOrAlias"] as? [String: Any])?["model"] as? String) ?? label
-            let groupName = classifyModelGroup(label: label, modelId: modelId)
-            let dedupeKey = "\(groupName)|\(label)"
-            guard seenWindowKey.insert(dedupeKey).inserted else { continue }
-
-            if byGroup[groupName] == nil {
-                groupOrder.append(groupName)
-            }
-            byGroup[groupName, default: []].append(
-                AntigravityQuotaWindow(id: modelId, label: label, usedPercent: used, resetsAt: reset)
-            )
+        func append(_ chunk: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closed else { return }
+            data.append(chunk)
         }
 
-        var groups: [AntigravityQuotaGroup] = []
-        for groupName in groupOrder {
-            guard let models = byGroup[groupName], !models.isEmpty else { continue }
-            // Keep models ordered from highest usage to lowest so the most constrained quota surfaces first.
-            let sorted = models.sorted { lhs, rhs in
-                if lhs.usedPercent != rhs.usedPercent { return lhs.usedPercent > rhs.usedPercent }
-                return lhs.label < rhs.label
-            }
-            groups.append(AntigravityQuotaGroup(name: groupName, windows: sorted))
+        func markEOF() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if eofSignaled { return false }
+            eofSignaled = true
+            return true
         }
 
-        guard let primary = selectPrimaryGroup(from: groups) else { return nil }
-        // Collapse the primary group to a single representative window when using model-level fallback,
-        // while preserving every model in `groups` for the hover tooltip.
-        let representative = primary.windows[0]
-        let primarySummary = AntigravityQuotaGroup(
-            name: primary.name,
-            windows: [
-                AntigravityQuotaWindow(
-                    id: representative.id,
-                    label: "cycle",
-                    usedPercent: representative.usedPercent,
-                    resetsAt: representative.resetsAt
-                )
-            ]
-        )
-        return AntigravityQuotaSnapshot(
-            capturedAt: capturedAt,
-            planName: planName,
-            primaryGroup: primarySummary,
-            groups: groups
-        )
-    }
-
-    // MARK: - Private helpers
-
-    private static func probe(port: Int, csrfToken: String, session: URLSession) async -> AntigravityQuotaSnapshot? {
-        for scheme in ["https", "http"] {
-            if let data = await post(scheme: scheme, port: port, path: summaryPath, body: "{}", csrfToken: csrfToken, session: session),
-               let snapshot = parseQuotaSummary(data) {
-                return snapshot
-            }
-            let metadataBody = #"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#
-            if let data = await post(scheme: scheme, port: port, path: userStatusPath, body: metadataBody, csrfToken: csrfToken, session: session),
-               let snapshot = parseUserStatus(data) {
-                return snapshot
-            }
-            if let data = await post(scheme: scheme, port: port, path: commandModelsPath, body: metadataBody, csrfToken: csrfToken, session: session),
-               let snapshot = parseUserStatus(data) {
-                return snapshot
-            }
-        }
-        return nil
-    }
-
-    private static func post(
-        scheme: String,
-        port: Int,
-        path: String,
-        body: String,
-        csrfToken: String,
-        session: URLSession
-    ) async -> Data? {
-        guard let url = URL(string: "\(scheme)://127.0.0.1:\(port)\(path)") else { return nil }
-        var request = URLRequest(url: url, timeoutInterval: 3)
-        request.httpMethod = "POST"
-        request.httpBody = Data(body.utf8)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
-        request.setValue(csrfToken, forHTTPHeaderField: "X-Codeium-Csrf-Token")
-        do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return nil
-            }
+        func finish() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            closed = true
             return data
-        } catch {
-            return nil
         }
     }
 
-    private static func runCommand(_ executable: String, arguments: [String]) -> String? {
+    static func runCommand(
+        _ executable: String,
+        arguments: [String],
+        timeout: TimeInterval = defaultCommandTimeout
+    ) -> String? {
+        let effectiveTimeout = max(timeout, 0.05)
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
+
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
-        let pipe = Pipe()
+
+        let stdoutPipe = Pipe()
+        let readHandle = stdoutPipe.fileHandleForReading
+        let writeHandle = stdoutPipe.fileHandleForWriting
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = pipe
+        process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
+
+        let buffer = CommandOutputBuffer()
+        let readDone = DispatchSemaphore(value: 0)
+        let exitDone = DispatchSemaphore(value: 0)
+
+        readHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                if buffer.markEOF() {
+                    readDone.signal()
+                }
+            } else {
+                buffer.append(chunk)
+            }
+        }
+
+        process.terminationHandler = { _ in
+            exitDone.signal()
+        }
+
         do {
             try process.run()
         } catch {
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? writeHandle.close()
             return nil
         }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
+
+        let waitResult = exitDone.wait(timeout: .now() + effectiveTimeout)
+        if waitResult == .timedOut {
+            if process.isRunning {
+                process.terminate()
+                if exitDone.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                    let pid = process.processIdentifier
+                    if pid > 0 {
+                        _ = kill(pid, SIGKILL)
+                    }
+                    _ = exitDone.wait(timeout: .now() + 0.5)
+                }
+            }
+            readHandle.readabilityHandler = nil
+            try? readHandle.close()
+            try? writeHandle.close()
+            _ = buffer.finish()
+            return nil
+        }
+
+        let drainTimeout = min(1.0, max(0.05, deadline.timeIntervalSinceNow))
+        _ = readDone.wait(timeout: .now() + drainTimeout)
+        readHandle.readabilityHandler = nil
+        try? readHandle.close()
+        try? writeHandle.close()
+
+        let data = buffer.finish()
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)
-    }
-
-    private static func extractFlag(_ flag: String, from command: String) -> String? {
-        let tokens = command.split(whereSeparator: \.isWhitespace).map(String.init)
-        for index in tokens.indices {
-            let token = tokens[index]
-            if token == flag, index + 1 < tokens.count {
-                return stripQuotes(tokens[index + 1])
-            }
-            let prefix = "\(flag)="
-            if token.hasPrefix(prefix) {
-                return stripQuotes(String(token.dropFirst(prefix.count)))
-            }
-        }
-        return nil
-    }
-
-    private static func stripQuotes(_ value: String) -> String {
-        if value.count >= 2,
-           (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
-            return String(value.dropFirst().dropLast())
-        }
-        return value
     }
 
     private static func usedPercent(from bucket: [String: Any]) -> Double? {
@@ -547,15 +368,6 @@ public enum AntigravityQuotaLoader {
         return groups.first
     }
 
-    private static func classifyModelGroup(label: String, modelId: String) -> String {
-        let combined = "\(label) \(modelId)".lowercased()
-        if combined.contains("gemini") { return "Gemini Models" }
-        if combined.contains("claude") || combined.contains("gpt") || combined.contains("o1") || combined.contains("o3") {
-            return "Claude and GPT models"
-        }
-        return "Antigravity Models"
-    }
-
     private static func parseResetDate(_ value: Any?) -> Date? {
         if let text = value as? String {
             if let iso = ClaudeUsageScanner.parseISO8601(text) { return iso }
@@ -586,23 +398,5 @@ public enum AntigravityQuotaLoader {
         if let value = value as? NSNumber { return value.doubleValue }
         if let value = value as? String { return Double(value) }
         return nil
-    }
-}
-
-/// Accepts self-signed certificates strictly for loopback (`127.0.0.1` / `localhost`) connections.
-private final class LoopbackTrustDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        let host = challenge.protectionSpace.host
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-           (host == "127.0.0.1" || host == "localhost"),
-           let trust = challenge.protectionSpace.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-        completionHandler(.performDefaultHandling, nil)
     }
 }

@@ -799,11 +799,11 @@ private struct CompactLeftWing: View {
             }
         }
         .task(id: showAntigravityQuota && (appState.collapsedQuotaAgent == .antigravity || appState.quotaAgent == .antigravity)) {
-            guard showAntigravityQuota, (appState.collapsedQuotaAgent == .antigravity || appState.quotaAgent == .antigravity) else { return }
-            while !Task.isCancelled {
-                await appState.refreshAntigravityQuota()
-                do { try await Task.sleep(for: .seconds(60)) } catch { break }
+            guard showAntigravityQuota, (appState.collapsedQuotaAgent == .antigravity || appState.quotaAgent == .antigravity) else {
+                appState.cancelPendingAntigravityQuotaRefresh()
+                return
             }
+            await appState.refreshAntigravityQuota()
         }
     }
 }
@@ -3685,10 +3685,7 @@ private struct AntigravityQuotaFooter: View {
             }
         }
         .task {
-            while !Task.isCancelled {
-                await appState.refreshAntigravityQuota()
-                do { try await Task.sleep(for: .seconds(60)) } catch { break }
-            }
+            await appState.refreshAntigravityQuota()
         }
     }
 }
@@ -3973,12 +3970,12 @@ private struct QuotaPaceMark: ViewModifier {
     }
 }
 
-private struct CollapsedQuotaChipWindow: Equatable {
+struct CollapsedQuotaChipWindow: Equatable {
     let tag: String?
     let remainingPercent: Double
 }
 
-private struct CollapsedQuotaChipModel: Equatable {
+struct CollapsedQuotaChipModel: Equatable {
     let title: String
     let windows: [CollapsedQuotaChipWindow]
     let stale: Bool
@@ -4046,7 +4043,7 @@ private struct CollapsedQuotaChipModel: Equatable {
                 help: lines.joined(separator: "\n")
             )
         case .antigravity:
-            guard showAntigravity, let snapshot = appState.antigravityQuota else {
+            guard showAntigravity, !appState.antigravityQuotaNotRunning, let snapshot = appState.antigravityQuota else {
                 return nil
             }
             let group = snapshot.group(forModel: session.model)
@@ -4069,7 +4066,9 @@ private struct CollapsedQuotaChipModel: Equatable {
                 title: group.shortName,
                 windows: chipWindows,
                 stale: appState.antigravityQuotaReadFailed,
-                help: AntigravityQuotaCopy.help(snapshot, l10n: l10n)
+                help: appState.antigravityQuotaReadFailed
+                    ? l10n["antigravity_quota_read_failed"]
+                    : AntigravityQuotaCopy.help(snapshot, l10n: l10n)
             )
         case .cursor:
             guard showCursor, let snapshot = appState.cursorQuota else {
