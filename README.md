@@ -11,7 +11,7 @@ CodeIsland 在 MacBook 刘海处显示 AI 编码助手的会话状态。展开�
 - **用量设置** — 把 Claude、Codex、Cursor 和 Grok 的用量选项集中到「用量与额度」。面板底部按当前会话所属的助手显示相应信息。
 - **Codex 桌面对话** — 识别由 ChatGPT 辅助进程启动的 Codex，合并此前误识别的重复卡片。点击桌面卡片可直接打开对应对话。
 - **Codex 审批** — 将 Codex 送来的权限请求显示在灵动岛，可在卡片上处理。
-- **Antigravity 模型显示** — 在会话卡片中显示模型名称，并在有数据时单独显示推理强度。
+- **Antigravity 模型显示** — 在会话卡片中显示模型名称，并在有数据时单独显示推理强度。CodeIsland 已停用 Antigravity 额度查询。
 - **macOS 多桌面** — 修复切换桌面后灵动岛可能消失的问题，并在调度中心（Mission Control）中隐藏面板。
 
 ## 从源码构建

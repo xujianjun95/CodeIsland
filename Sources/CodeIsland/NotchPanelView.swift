@@ -127,7 +127,6 @@ struct NotchPanelView: View {
     @AppStorage(SettingsKey.showCodexQuota) private var showCodexQuota = SettingsDefaults.showCodexQuota
     @AppStorage(SettingsKey.showGrokQuota) private var showGrokQuota = SettingsDefaults.showGrokQuota
     @AppStorage(SettingsKey.showCursorQuota) private var showCursorQuota = SettingsDefaults.showCursorQuota
-    @AppStorage(SettingsKey.showAntigravityQuota) private var showAntigravityQuota = SettingsDefaults.showAntigravityQuota
     @AppStorage(SettingsKey.claudeQuotaChip) private var claudeQuotaChip = SettingsDefaults.claudeQuotaChip
     @AppStorage(SettingsKey.hapticOnHover) private var hapticOnHover = SettingsDefaults.hapticOnHover
     @AppStorage(SettingsKey.hapticIntensity) private var hapticIntensity = SettingsDefaults.hapticIntensity
@@ -249,7 +248,6 @@ struct NotchPanelView: View {
             showCodex: showCodexQuota,
             showGrok: showGrokQuota,
             showCursor: showCursorQuota,
-            showAntigravity: showAntigravityQuota,
             l10n: L10n.shared,
             includeAllWindows: true
         )
@@ -283,7 +281,6 @@ struct NotchPanelView: View {
             showCodex: showCodexQuota,
             showGrok: showGrokQuota,
             showCursor: showCursorQuota,
-            showAntigravity: showAntigravityQuota,
             l10n: L10n.shared,
             includeAllWindows: false
         ) {
@@ -672,7 +669,6 @@ private struct CompactLeftWing: View {
     @AppStorage(SettingsKey.showCodexQuota) private var showCodexQuota = SettingsDefaults.showCodexQuota
     @AppStorage(SettingsKey.showGrokQuota) private var showGrokQuota = SettingsDefaults.showGrokQuota
     @AppStorage(SettingsKey.showCursorQuota) private var showCursorQuota = SettingsDefaults.showCursorQuota
-    @AppStorage(SettingsKey.showAntigravityQuota) private var showAntigravityQuota = SettingsDefaults.showAntigravityQuota
     @AppStorage(SettingsKey.claudeQuotaChip) private var claudeQuotaChip = SettingsDefaults.claudeQuotaChip
 
     private var displaySession: SessionSnapshot? {
@@ -744,7 +740,6 @@ private struct CompactLeftWing: View {
                     showCodex: showCodexQuota,
                     showGrok: showGrokQuota,
                     showCursor: showCursorQuota,
-                    showAntigravity: showAntigravityQuota,
                     l10n: L10n.shared,
                     includeAllWindows: false
                 ) {
@@ -797,13 +792,6 @@ private struct CompactLeftWing: View {
                 await appState.refreshCursorQuota()
                 do { try await Task.sleep(for: .seconds(60)) } catch { break }
             }
-        }
-        .task(id: showAntigravityQuota && (appState.collapsedQuotaAgent == .antigravity || appState.quotaAgent == .antigravity)) {
-            guard showAntigravityQuota, (appState.collapsedQuotaAgent == .antigravity || appState.quotaAgent == .antigravity) else {
-                appState.cancelPendingAntigravityQuotaRefresh()
-                return
-            }
-            await appState.refreshAntigravityQuota()
         }
     }
 }
@@ -3071,7 +3059,6 @@ private struct SessionListView: View {
     @AppStorage(SettingsKey.showCodexQuota) private var showCodexQuota = SettingsDefaults.showCodexQuota
     @AppStorage(SettingsKey.showGrokQuota) private var showGrokQuota = SettingsDefaults.showGrokQuota
     @AppStorage(SettingsKey.showCursorQuota) private var showCursorQuota = SettingsDefaults.showCursorQuota
-    @AppStorage(SettingsKey.showAntigravityQuota) private var showAntigravityQuota = SettingsDefaults.showAntigravityQuota
     @AppStorage(SettingsKey.sessionListDensity) private var densityRaw = SettingsDefaults.sessionListDensity
     @AppStorage(SettingsKey.contentFontSize) private var contentFontSize = SettingsDefaults.contentFontSize
     @AppStorage(SettingsKey.showProjectName) private var showProjectName = SettingsDefaults.showProjectName
@@ -3282,9 +3269,6 @@ private struct SessionListView: View {
                 if appState.quotaAgent == .cursor && showCursorQuota {
                     CursorQuotaFooter(appState: appState)
                 }
-                if appState.quotaAgent == .antigravity && showAntigravityQuota {
-                    AntigravityQuotaFooter(appState: appState)
-                }
             }
         }
     }
@@ -3401,114 +3385,7 @@ private struct CursorQuotaFooter: View {
     }
 }
 
-private enum AntigravityQuotaCopy {
-    static func lines(for group: AntigravityQuotaGroup, l10n: L10n, now: Date) -> [String] {
-        let windows = Array(group.windows.prefix(2))
-        return windows.enumerated().map { index, window in
-            QuotaSentenceStyle.line(
-                name: index == 0 ? group.shortName : nil,
-                window: windowLabel(window.label, l10n: l10n),
-                percent: window.usedPercent,
-                resetsAt: window.resetsAt,
-                l10n: l10n,
-                now: now
-            )
-        }
-    }
-
-    static func help(_ snapshot: AntigravityQuotaSnapshot, l10n: L10n) -> String {
-        var lines: [String] = []
-        if let plan = snapshot.planName {
-            lines.append(plan)
-        }
-        let multiGroup = snapshot.groups.count > 1
-        for group in snapshot.groups {
-            for window in group.windows {
-                let label = windowLabel(window.label, l10n: l10n)
-                let remaining = QuotaSentenceStyle.remainingPercent(window.usedPercent)
-                if multiGroup {
-                    lines.append("\(group.shortName) · \(label): \(remaining)%")
-                } else {
-                    lines.append("\(label): \(remaining)%")
-                }
-            }
-        }
-        lines.append("\(l10n["codex_quota_updated"]) \(snapshot.capturedAt.formatted(date: .abbreviated, time: .shortened))")
-        return lines.joined(separator: "\n")
-    }
-
-    static func windowLabel(_ raw: String, l10n: L10n) -> String {
-        let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch lowered {
-        case "5h":
-            return l10n["quota_window_5h"]
-        case "weekly", "week", "7d":
-            return l10n["quota_window_week"]
-        case "cycle":
-            return l10n["quota_window_cycle"]
-        default:
-            if lowered.hasSuffix("h"), let hours = Int(lowered.dropLast()), hours > 0 {
-                return hours == 5 ? l10n["quota_window_5h"] : String(format: l10n["quota_window_hours"], hours)
-            }
-            return raw
-        }
-    }
-
-    static func shortResetText(_ date: Date?, l10n: L10n, now: Date) -> String? {
-        guard let date else { return nil }
-        if date <= now { return l10n["codex_quota_expired"] }
-        let comps = Calendar.current.dateComponents([.month, .day, .hour, .minute], from: date)
-        guard let month = comps.month, let day = comps.day, let hour = comps.hour, let minute = comps.minute else {
-            return nil
-        }
-        return String(format: "%02d/%02d %02d:%02d", month, day, hour, minute)
-    }
-
-    static func ringColor(remainingPercent: Double) -> Color {
-        if remainingPercent >= 40 { return QuotaStyle.surplus }
-        if remainingPercent >= 15 { return QuotaStyle.warning }
-        return QuotaStyle.critical
-    }
-
-    static func splitWindows(in group: AntigravityQuotaGroup) -> (shortWindow: AntigravityQuotaWindow?, weeklyWindow: AntigravityQuotaWindow?) {
-        var shortWindow: AntigravityQuotaWindow?
-        var weeklyWindow: AntigravityQuotaWindow?
-        for window in group.windows {
-            let lowered = window.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if lowered == "weekly" || lowered == "week" || lowered == "7d" || lowered.contains("week") {
-                if weeklyWindow == nil {
-                    weeklyWindow = window
-                } else if shortWindow == nil {
-                    shortWindow = window
-                }
-            } else {
-                if shortWindow == nil {
-                    shortWindow = window
-                } else if weeklyWindow == nil {
-                    weeklyWindow = window
-                }
-            }
-        }
-        return (shortWindow, weeklyWindow)
-    }
-
-    static func compactWindowTag(_ window: AntigravityQuotaWindow, l10n: L10n) -> String {
-        let lowered = window.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        switch lowered {
-        case "5h":
-            return "5h"
-        case "weekly", "week", "7d":
-            return "week"
-        case "cycle":
-            let localized = l10n["quota_window_cycle"]
-            return localized.count <= 3 ? localized : "cycle"
-        default:
-            return window.label
-        }
-    }
-}
-
-private struct AntigravityQuotaRing: View {
+private struct QuotaRing: View {
     let remainingFraction: Double
     let color: Color
     var size: CGFloat = 11
@@ -3524,169 +3401,6 @@ private struct AntigravityQuotaRing: View {
                 .rotationEffect(.degrees(-90))
         }
         .frame(width: size, height: size)
-    }
-}
-
-private struct AntigravityQuotaCell: View {
-    let window: AntigravityQuotaWindow?
-    let isActiveGroup: Bool
-    let l10n: L10n
-    let now: Date
-    var alignment: Alignment = .leading
-
-    var body: some View {
-        Group {
-            if let window {
-                let remaining = QuotaSentenceStyle.remainingPercent(window.usedPercent)
-                let color = AntigravityQuotaCopy.ringColor(remainingPercent: window.remainingPercent)
-                HStack(spacing: 5) {
-                    Text(AntigravityQuotaCopy.compactWindowTag(window, l10n: l10n))
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.45))
-                        .frame(width: 26, alignment: .leading)
-                    AntigravityQuotaRing(
-                        remainingFraction: window.remainingPercent / 100,
-                        color: color
-                    )
-                    Text("\(remaining)%")
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.white.opacity(isActiveGroup ? 0.92 : 0.72))
-                        .frame(width: 28, alignment: .trailing)
-                    if let reset = AntigravityQuotaCopy.shortResetText(window.resetsAt, l10n: l10n, now: now) {
-                        Text(reset)
-                            .font(.system(size: 9.5, weight: .regular, design: .monospaced))
-                            .foregroundStyle(.white.opacity(0.40))
-                            .lineLimit(1)
-                    }
-                }
-            } else {
-                Text("—")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.22))
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: alignment)
-    }
-}
-
-private struct AntigravityQuotaFooter: View {
-    var appState: AppState
-    @ObservedObject private var l10n = L10n.shared
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isExpanded = false
-    @State private var hovering = false
-
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            if let snapshot = appState.antigravityQuota {
-                let activeGroup = snapshot.group(forModel: appState.quotaSessionModel)
-                let canExpand = snapshot.groups.count > 1
-                let helpText = appState.antigravityQuotaReadFailed
-                    ? l10n["antigravity_quota_read_failed"]
-                    : AntigravityQuotaCopy.help(snapshot, l10n: l10n)
-
-                Group {
-                    if isExpanded && canExpand {
-                        VStack(spacing: 0) {
-                            ForEach(Array(snapshot.groups.enumerated()), id: \.offset) { index, group in
-                                if index > 0 {
-                                    Rectangle()
-                                        .fill(Color.white.opacity(0.06))
-                                        .frame(height: 0.5)
-                                        .padding(.vertical, 5)
-                                }
-                                let isActive = group.name == activeGroup.name
-                                let minRemaining = group.windows.map(\.remainingPercent).min() ?? 100
-                                let split = AntigravityQuotaCopy.splitWindows(in: group)
-                                HStack(spacing: 8) {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(isActive ? AntigravityQuotaCopy.ringColor(remainingPercent: minRemaining) : Color.clear)
-                                            .frame(width: 5, height: 5)
-                                        Text(group.shortName)
-                                            .font(.system(size: 10, weight: isActive ? .semibold : .medium, design: .monospaced))
-                                            .foregroundStyle(.white.opacity(isActive ? 0.92 : 0.60))
-                                            .lineLimit(1)
-                                    }
-                                    .frame(width: 86, alignment: .leading)
-
-                                    AntigravityQuotaCell(
-                                        window: split.shortWindow,
-                                        isActiveGroup: isActive,
-                                        l10n: l10n,
-                                        now: context.date,
-                                        alignment: .leading
-                                    )
-                                    AntigravityQuotaCell(
-                                        window: split.weeklyWindow,
-                                        isActiveGroup: isActive,
-                                        l10n: l10n,
-                                        now: context.date,
-                                        alignment: .trailing
-                                    )
-
-                                    Image(systemName: "chevron.up")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                        .foregroundStyle(.white.opacity(hovering ? 0.75 : 0.45))
-                                        .opacity(index == 0 ? 1 : 0)
-                                        .frame(width: 12, alignment: .trailing)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(hovering ? Color.white.opacity(0.075) : Color.white.opacity(0.05))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(Color.white.opacity(0.09), lineWidth: 0.75)
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.top, 4)
-                        .padding(.bottom, 10)
-                    } else {
-                        let lineText = AntigravityQuotaCopy.lines(for: activeGroup, l10n: l10n, now: context.date)
-                            .joined(separator: "    ")
-                        HStack(spacing: 6) {
-                            Text(lineText)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                .foregroundStyle(.white.opacity(0.65))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if canExpand {
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8, weight: .semibold))
-                                    .foregroundStyle(.white.opacity(hovering ? 0.75 : 0.45))
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.top, 5)
-                        .padding(.bottom, 7)
-                    }
-                }
-                .contentShape(Rectangle())
-                .help(helpText)
-                .onHover { hovering = $0 }
-                .onTapGesture {
-                    guard canExpand else { return }
-                    withAnimation(reduceMotion ? nil : NotchAnimation.micro) {
-                        isExpanded.toggle()
-                    }
-                }
-            } else {
-                Text(l10n[appState.antigravityQuotaReadFailed ? "antigravity_quota_read_failed" : "antigravity_quota_unavailable"])
-                    .font(.system(size: 10))
-                    .foregroundStyle(.white.opacity(0.55))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
-            }
-        }
-        .task {
-            await appState.refreshAntigravityQuota()
-        }
     }
 }
 
@@ -3792,6 +3506,12 @@ private enum QuotaStyle {
     static let critical = Color(red: 1.0, green: 0.4, blue: 0.4)
     /// A weekly window in surplus — budget worth burning before it resets.
     static let surplus = Color(red: 0.42, green: 0.85, blue: 0.58)
+
+    static func ringColor(remainingPercent: Double) -> Color {
+        if remainingPercent >= 40 { return QuotaStyle.surplus }
+        if remainingPercent >= 15 { return QuotaStyle.warning }
+        return QuotaStyle.critical
+    }
 
     static func color(_ level: ClaudeQuotaLimit.Level) -> Color {
         switch level {
@@ -3993,7 +3713,6 @@ struct CollapsedQuotaChipModel: Equatable {
         showCodex: Bool,
         showGrok: Bool,
         showCursor: Bool,
-        showAntigravity: Bool,
         l10n: L10n,
         includeAllWindows: Bool,
         now: Date = Date()
@@ -4007,7 +3726,7 @@ struct CollapsedQuotaChipModel: Equatable {
         let compactWeek = "week"
 
         switch agent {
-        case .claude:
+        case .claude, .antigravity:
             return nil
         case .codex:
             guard showCodex, let snapshot = appState.codexQuota else {
@@ -4041,34 +3760,6 @@ struct CollapsedQuotaChipModel: Equatable {
                 windows: chipWindows,
                 stale: appState.codexQuotaReadFailed,
                 help: lines.joined(separator: "\n")
-            )
-        case .antigravity:
-            guard showAntigravity, !appState.antigravityQuotaNotRunning, let snapshot = appState.antigravityQuota else {
-                return nil
-            }
-            let group = snapshot.group(forModel: session.model)
-            let picked: [AntigravityQuotaWindow]
-            if includeAllWindows {
-                picked = Array(group.windows.prefix(2))
-            } else if let lowest = group.lowestRemainingWindow() {
-                picked = [lowest]
-            } else {
-                picked = []
-            }
-            guard !picked.isEmpty else { return nil }
-            let chipWindows = picked.map { item in
-                CollapsedQuotaChipWindow(
-                    tag: AntigravityQuotaCopy.compactWindowTag(item, l10n: l10n),
-                    remainingPercent: item.remainingPercent
-                )
-            }
-            return CollapsedQuotaChipModel(
-                title: group.shortName,
-                windows: chipWindows,
-                stale: appState.antigravityQuotaReadFailed,
-                help: appState.antigravityQuotaReadFailed
-                    ? l10n["antigravity_quota_read_failed"]
-                    : AntigravityQuotaCopy.help(snapshot, l10n: l10n)
             )
         case .cursor:
             guard showCursor, let snapshot = appState.cursorQuota else {
@@ -4119,7 +3810,7 @@ private struct CollapsedQuotaChip: View {
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(.white.opacity(0.30))
                 }
-                let color = AntigravityQuotaCopy.ringColor(remainingPercent: window.remainingPercent)
+                let color = QuotaStyle.ringColor(remainingPercent: window.remainingPercent)
                 HStack(spacing: 3.5) {
                     if let tag = window.tag {
                         Text(tag)
@@ -4127,7 +3818,7 @@ private struct CollapsedQuotaChip: View {
                             .foregroundStyle(.white.opacity(0.48))
                             .lineLimit(1)
                     }
-                    AntigravityQuotaRing(
+                    QuotaRing(
                         remainingFraction: window.remainingPercent / 100,
                         color: color,
                         size: 9
