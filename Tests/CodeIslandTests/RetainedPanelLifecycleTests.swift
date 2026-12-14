@@ -34,7 +34,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         super.tearDown()
     }
 
-    func testHiddenLiveTextUpdatesDoNotRunBlurAnimations() {
+    func testHiddenLiveTextUpdatesDoNotRunFadeAnimations() {
         struct Scene: View {
             let model: Model
             var body: some View {
@@ -59,14 +59,14 @@ final class RetainedPanelLifecycleTests: XCTestCase {
             }
         }
         XCTAssertGreaterThan(changes, 5)
-        XCTAssertLessThanOrEqual(host.layouts, 75, "hidden live text drives display-rate blur animations")
+        XCTAssertLessThanOrEqual(host.layouts, 75, "hidden live text drives display-rate fades")
 
         model.expanded = true
         pump(host, for: 0.3)
         host.layouts = 0
-        model.text = "Visible text still morphs"
+        model.text = "Visible text still fades"
         pump(host, for: 0.3)
-        XCTAssertGreaterThan(host.layouts, 8, "revealed text lost its morph animation")
+        XCTAssertGreaterThan(host.layouts, 8, "revealed text lost its fade animation")
     }
 
     func testHiddenCallbackCancelsValidationBeforeQuickReopen() {
@@ -124,6 +124,49 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         XCTAssertTrue(writes.dropFirst(beforeReset).allSatisfy { $0 == 0 },
                       "a cancelled shake still animates the retained card")
         XCTAssertEqual(offset.wrappedValue, 0)
+    }
+
+    func testRowsFadeTogetherAfterTheShellOpens() throws {
+        struct Scene: View {
+            let model: Model
+            var body: some View {
+                VStack(spacing: 0) {
+                    Color.black.frame(height: 32)
+                    CollapsiblePanelContent(expanded: model.expanded, width: 580) {
+                        Color.black.frame(height: 300)
+                            .overlay(alignment: .top) { Color.white.frame(height: 8) }
+                            .overlay(alignment: .bottom) { Color.white.frame(height: 8) }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .background(Color.black)
+            }
+        }
+        let model = Model()
+        let host = install(Scene(model: model))
+        pump(host, for: 0.1)
+        // The two white strips stand in for the first and last line of text.
+        func rows() throws -> (top: CGFloat, bottom: CGFloat) {
+            let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            func brightness(_ y: CGFloat) throws -> CGFloat {
+                let row = Int(y * CGFloat(bitmap.pixelsHigh) / host.bounds.height)
+                return try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: row)?.usingColorSpace(.deviceRGB)).redComponent
+            }
+            return try (brightness(36), brightness(328))
+        }
+        let response = NotchAnimationMetrics.openResponse
+        withAnimation(NotchAnimation.open) { model.expanded = true }
+        pump(host, for: response * 0.30)
+        XCTAssertLessThan(try rows().top, 0.05, "面板展开途中不要逐行露出文字")
+        pump(host, for: response * 0.55)
+        let fading = try rows()
+        XCTAssertGreaterThan(fading.top, 0.1, "淡入时首行必须已经归位")
+        XCTAssertEqual(fading.top, fading.bottom, accuracy: 0.05, "首尾两行应在原位同步淡入")
+        pump(host, for: response * 0.35)
+        let visible = try rows()
+        XCTAssertGreaterThan(visible.top, 0.95)
+        XCTAssertGreaterThan(visible.bottom, 0.95)
     }
 
     func testClosedContentLeavesTheAreaUnderTheIsland() {
@@ -190,7 +233,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
     }
 
     func testCollapsedPanelKeepsItsListOutOfTheWindow() throws {
-        let panel = try RealPanel(sessions: 8, notchHeight: 32)
+        let panel = try RealPanel(sessions: 8, notchHeight: 32, settings: [SettingsKey.aiMessageLines: 0])
         defer { panel.close() }
         panel.state.surface = .sessionList
         panel.settle()
@@ -207,7 +250,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         // A lazy stack guessed the height of the cards it had not built yet:
         // the list's scrollable height (and the measurement deciding whether
         // it scrolls at all) changed as it was scrolled through.
-        let panel = try RealPanel(sessions: 8, notchHeight: 32)
+        let panel = try RealPanel(sessions: 8, notchHeight: 32, settings: [SettingsKey.aiMessageLines: 0])
         defer { panel.close() }
         panel.state.surface = .sessionList
         panel.settle()
@@ -227,7 +270,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
     func testReopenedListStartsAtTheTop() throws {
         // Built afresh, the list opened at its top, where the cards that need
         // you sort. Kept across openings, it reopened wherever it was left.
-        let panel = try RealPanel(sessions: 8, notchHeight: 32)
+        let panel = try RealPanel(sessions: 8, notchHeight: 32, settings: [SettingsKey.aiMessageLines: 0])
         defer { panel.close() }
         panel.state.surface = .sessionList
         panel.settle()
@@ -309,29 +352,29 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         // that turned over while the list was closed opened on the old minute.
         // Off where AppState reads it, so opening reads no Codex logs of this
         // Mac; the panel reads it from its own store.
-        let sandbox = DefaultsSandbox(keys: [SettingsKey.showCodexLimits])
+        let sandbox = DefaultsSandbox(keys: [SettingsKey.showClaudeQuota])
         defer { sandbox.restore() }
-        // "3h10m" for the first 2.5 s, "3h09m" after.
-        let resetsAt = Date().addingTimeInterval(11_341 + 2.5)
-        let reading = CodexRateLimits.Reading(limits: [
+        // Future reset time for the first 3.0 s, expired after.
+        let resetsAt = Date().addingTimeInterval(3.0)
+        let snapshot = ClaudeQuotaSnapshot(limits: [
             ClaudeQuotaLimit(kind: .session, percent: 33, resetsAt: resetsAt),
-        ], observedAt: Date(), planType: nil)
-        let settings: [String: Any] = [SettingsKey.showCodexLimits: true]
+        ], fetchedAt: Date())
+        let settings: [String: Any] = [SettingsKey.showClaudeQuota: true]
         let retained = try RealPanel(sessions: 3, notchHeight: 32, settings: settings)
         defer { retained.close() }
-        retained.state.codexLimits = reading
+        retained.state.claudeQuota.applyPreview(snapshot)
         retained.state.surface = .sessionList
         retained.settle()
         let oldMinute = try retained.pixels()
         withAnimation(NotchAnimation.close) { retained.state.surface = .collapsed }
         retained.settle(CollapsiblePanelContent<EmptyView>.closingDuration + 0.3)
-        while Date() < resetsAt.addingTimeInterval(-11_341 + 1.2) { retained.settle(0.1) }
+        while Date() < resetsAt.addingTimeInterval(0.2) { retained.settle(0.1) }
         withAnimation(NotchAnimation.open) { retained.state.surface = .sessionList }
         retained.settle()
 
         let fresh = try RealPanel(sessions: 3, notchHeight: 32, settings: settings)
         defer { fresh.close() }
-        fresh.state.codexLimits = reading
+        fresh.state.claudeQuota.applyPreview(snapshot)
         fresh.state.surface = .sessionList
         fresh.settle()
         let newMinute = try fresh.pixels()
@@ -432,7 +475,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         // Kept across openings, the hidden list redrew and laid itself out on
         // every session update while nobody could see it. It now holds what
         // it showed and takes the updates when it opens.
-        let panel = try RealPanel(sessions: 8, notchHeight: 32)
+        let panel = try RealPanel(sessions: 8, notchHeight: 32, settings: [SettingsKey.aiMessageLines: 0])
         defer { panel.close() }
         panel.state.surface = .sessionList
         panel.settle()
@@ -470,7 +513,7 @@ final class RetainedPanelLifecycleTests: XCTestCase {
     func testRetainedListIsLaidOutOnceWhetherShownOrNot() throws {
         // Revealing must not lay the cards out again: the scroll area keeps
         // the height it was given while the panel was closed.
-        let panel = try RealPanel(sessions: 8, notchHeight: 32)
+        let panel = try RealPanel(sessions: 8, notchHeight: 32, settings: [SettingsKey.aiMessageLines: 0])
         defer { panel.close() }
         panel.settle()
         let scroll = try XCTUnwrap(panel.scrollView(), "the collapsed list was discarded")

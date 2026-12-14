@@ -4,6 +4,13 @@ import XCTest
 @testable import CodeIsland
 
 final class PanelWindowControllerTests: XCTestCase {
+    @MainActor
+    func testIslandStaysAtTopDuringShowDesktopAndMissionControl() {
+        let behavior = KeyablePanel.islandBehavior
+        XCTAssertTrue(behavior.contains([.stationary, .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]))
+        XCTAssertFalse(behavior.contains(.transient), "临时浮窗会在显示桌面时被系统移走")
+    }
+
     func testScreenHopMotionUsesMoreVisibleTiming() {
         let motion = PanelWindowController.screenHopMotion()
 

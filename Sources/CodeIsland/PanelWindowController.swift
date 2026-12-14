@@ -45,6 +45,10 @@ enum PanelKeyboard {
 
 /// The island's window (internal for its tests).
 final class KeyablePanel: NSPanel {
+    static let islandBehavior: NSWindow.CollectionBehavior = [
+        .canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle
+    ]
+
     /// Set when the user hands the island the keyboard — a click into a
     /// text field (`PanelKeyPolicy`), or opening something that reads keys
     /// (`takeKeyboard`) — and cleared when the panel resigns key, so the
@@ -367,7 +371,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         panel.hasShadow = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.collectionBehavior = KeyablePanel.islandBehavior
         panel.sharingType = .readOnly
         panel.contentView = contentView
         panel.delegate = self

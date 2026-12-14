@@ -496,8 +496,8 @@ extension AppState {
             if let text = AiWorkStatusMapper.progressText(from: data) {
                 if eventName == "stream.text_delta" || eventName == "stream.thinking_delta" {
                     // Deltas are tiny fragments. Putting each one into toolDescription
-                    // (a) looks like noise and (b) re-triggers MorphText's blur on every
-                    // token so the `$` row stays permanently blurred while streaming.
+                    // (a) looks like noise and (b) re-triggers the text fade on every
+                    // token so the `$` row stays hard to read while streaming.
                     // Accumulate into lastAssistantMessage and show a trailing preview.
                     let existing = snapshot.lastAssistantMessage ?? ""
                     let merged = existing.isEmpty ? text : (existing + text)

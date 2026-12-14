@@ -85,18 +85,23 @@ struct CollapsiblePanelContent<Content: View>: View {
     let expanded: Bool
     let width: CGFloat
     @ViewBuilder let content: Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var visibility = PanelContentVisibility(isVisible: false)
     /// Closed, and done closing: the content is out of the window.
     @State private var settledClosed = true
     @State private var settleTask: Task<Void, Never>?
 
     var body: some View {
-        RevealLayout(revealed: expanded ? 1 : 0, parked: !expanded && settledClosed) {
+        RevealLayout(revealed: expanded ? 1 : 0) {
             VStack(spacing: 0) { content }
                 .frame(width: width)
         }
-        .opacity(expanded ? 1 : 0)
         .clipped()
+        // Keep the parking distance out of the spring that reveals the shell.
+        .offset(y: settledClosed ? -100_000 : 0)
+        .animation(reduceMotion ? nil : fade) { view in
+            view.opacity(expanded ? 1 : 0)
+        }
         .allowsHitTesting(expanded)
         .accessibilityHidden(!expanded)
         .environment(\.panelContentVisibility, visibility)
@@ -105,7 +110,9 @@ struct CollapsiblePanelContent<Content: View>: View {
             settleTask?.cancel()
             settleTask = nil
             if visible {
-                settledClosed = false
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { settledClosed = false }
             } else if !settledClosed {
                 // The closing animation still shows the content shrinking away.
                 settleTask = Task { @MainActor in
@@ -116,6 +123,12 @@ struct CollapsiblePanelContent<Content: View>: View {
             }
         }
         .onDisappear { settleTask?.cancel() }
+    }
+
+    private var fade: Animation {
+        if !expanded { return .easeOut(duration: NotchAnimationMetrics.closeResponse * 0.20) }
+        let response = NotchAnimationMetrics.openResponse
+        return .easeOut(duration: response * 0.34).delay(response * 0.65)
     }
 
     /// How long the panel's close spring takes to settle, at the user's
@@ -129,12 +142,8 @@ struct CollapsiblePanelContent<Content: View>: View {
 /// `revealed` fraction of that height, top first. Opening and closing animate
 /// this one number: the subview is offered the same size on every frame, so
 /// SwiftUI reuses its measurement instead of laying the rows out again.
-/// `parked` places the subview far above its slot, outside any window, at
-/// the same size (moving it lays nothing out again).
 struct RevealLayout: Layout {
     var revealed: CGFloat
-    var parked = false
-    static let parkingDistance: CGFloat = 100_000
 
     var animatableData: CGFloat {
         get { revealed }
@@ -148,7 +157,6 @@ struct RevealLayout: Layout {
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let y = parked ? bounds.minY - Self.parkingDistance : bounds.minY
-        subviews.first?.place(at: CGPoint(x: bounds.minX, y: y), anchor: .topLeading, proposal: proposal)
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
     }
 }
