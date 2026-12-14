@@ -251,7 +251,13 @@ public enum CLIProcessResolver {
         return immediateParentPID
     }
 
-    /// `_term_bundle` for a Codex hook that reached the bridge without one.
+    /// The bundle id of ChatGPT's helper apps: in ChatGPT 26.1120
+    /// `Codex (Aperitif).app`, `Codex (Service).app` and both GPU helpers
+    /// declare it. A Codex hook that inherited it is no terminal's, so its
+    /// ancestry decides whether it belongs to Desktop.
+    public static let codexHelperBundleIdentifier = "com.openai.codex.helper"
+
+    /// `_term_bundle` for a Codex hook that reached the bridge without the Desktop app's bundle.
     /// ChatGPT starts Codex Desktop's app-server
     /// (`ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex`)
     /// without `__CFBundleIdentifier`, so its hooks were keyed as a CLI
@@ -261,42 +267,49 @@ public enum CLIProcessResolver {
     /// `codex-cli/bin/codex` launcher) and the app-server Claude Code's Codex
     /// plugin starts (#368), and its own outermost `.app` is ChatGPT.app every
     /// time. So the nearest Codex process must run the `app-server` subcommand,
-    /// and its direct parent must be the app itself or its packaged Node
-    /// utility process. Other bundled tool hosts share the outer bundle ID
-    /// but launch separate app-servers.
+    /// and its direct parent must be the app itself; `exec codex` in ChatGPT's
+    /// own terminal also leaves ChatGPT as the parent.
+    /// Bundled tool hosts share that outer bundle ID, so the parent must also
+    /// be the app itself (see ``isCodexDesktopHost(_:appPath:)``).
     public static func codexDesktopTermBundle(ancestry: [ProcessAncestor]) -> String? {
         guard let codexIndex = ancestry.firstIndex(where: {
             sourceMatchesExecutablePath($0.executablePath ?? "", source: "codex")
         }), isCodexAppServerInvocation(ancestry[codexIndex].arguments),
-              codexIndex + 1 < ancestry.count else {
+              codexIndex + 1 < ancestry.count,
+              ancestry[codexIndex + 1].bundleIdentifier == "com.openai.codex",
+              let parentPath = ancestry[codexIndex + 1].executablePath,
+              let appPath = HostHarnessResolver.outermostAppBundlePath(forExecutable: parentPath),
+              isCodexDesktopHost(ancestry[codexIndex + 1], appPath: appPath) else {
             return nil
         }
-        let parent = ancestry[codexIndex + 1]
-        guard parent.bundleIdentifier == "com.openai.codex",
-              let parentPath = parent.executablePath,
-              let appPath = HostHarnessResolver.outermostAppBundlePath(forExecutable: parentPath) else {
-            return nil
-        }
-        let app = URL(fileURLWithPath: appPath).standardizedFileURL
-        let executable = URL(fileURLWithPath: parentPath).standardizedFileURL
-        if executable.deletingLastPathComponent().path == app.appendingPathComponent("Contents/MacOS").path {
-            return parent.bundleIdentifier
-        }
+        return ancestry[codexIndex + 1].bundleIdentifier
+    }
 
-        // The Chromium framework's version directory can change on every update.
-        let framework = app.appendingPathComponent("Contents/Frameworks/Codex Framework.framework/Versions")
-        let helperPath = executable.pathComponents.dropFirst(framework.pathComponents.count)
-        guard executable.pathComponents.starts(with: framework.pathComponents),
-              helperPath.count == 6,
-              helperPath.dropFirst().elementsEqual([
-                "Helpers", "Codex (Aperitif).app", "Contents", "MacOS", "Codex (Aperitif)"
-              ]),
-              parent.arguments.contains("--utility-sub-type=node.mojom.NodeService"),
-              let codexPath = ancestry[codexIndex].executablePath,
-              HostHarnessResolver.outermostAppBundlePath(forExecutable: codexPath) == appPath else {
-            return nil
+    /// Whether the app-server's parent is ChatGPT itself rather than a tool it
+    /// bundles (`Contents/Resources/cua_node/bin/node_repl`). Older builds start
+    /// the app-server from the main executable in `Contents/MacOS`; newer ones
+    /// (ChatGPT 26.1117) start it from a Node-service utility process: a helper
+    /// app inside the app's own `Contents/Frameworks`, run with
+    /// `--type=utility --utility-sub-type=node.mojom.NodeService`.
+    ///
+    /// Only those arguments mark the helper, not its name or place. ChatGPT
+    /// 26.1120 runs it as `Codex Framework.framework/Versions/<v>/Helpers/
+    /// Codex (Aperitif).app` because Chromium 157 turned on its AperitifHelpers
+    /// feature; with the feature off the same process runs from the helpers'
+    /// pre-157 names, and an Electron build keeps its helpers directly in
+    /// `Contents/Frameworks` (`Codex Helper.app`).
+    static func isCodexDesktopHost(_ parent: ProcessAncestor, appPath: String) -> Bool {
+        guard let parentPath = parent.executablePath else { return false }
+        let parentDirectory = URL(fileURLWithPath: parentPath).standardizedFileURL.deletingLastPathComponent().path
+        let app = URL(fileURLWithPath: appPath).standardizedFileURL
+        if parentDirectory == app.appendingPathComponent("Contents/MacOS").path {
+            return true
         }
-        return parent.bundleIdentifier
+        let frameworks = app.appendingPathComponent("Contents/Frameworks").path + "/"
+        return parentDirectory.hasPrefix(frameworks)
+            && parentDirectory.hasSuffix(".app/Contents/MacOS")
+            && parent.arguments.contains("--type=utility")
+            && parent.arguments.contains("--utility-sub-type=node.mojom.NodeService")
     }
 
     /// Desktop runs `codex [-c key=value]… app-server …`. Anything else ahead
@@ -478,9 +491,15 @@ public struct HookEvent {
     /// conversation was parked in `subagents` (SessionStart and prompts never
     /// reached the card) and its first Stop tombstoned the id, so every later
     /// turn was dropped. The raw id stays in `rawJSON`.
+    ///
+    /// The dsh-island plugin that bridges DeepSeek Harness does the same: it
+    /// sends every event of an agent with that agent's id as both `session_id`
+    /// and `agent_id`, a subagent's included, which gets a card of its own. Read
+    /// as a subagent, a DSH conversation's tool steps and approvals were filed
+    /// under a subagent of its own card instead of on the card.
     static func agentIdMarksSubagent(source: String?) -> Bool {
         switch SessionSnapshot.normalizedSupportedSource(source) {
-        case "trae", "traecn": return false
+        case "trae", "traecn", "dsh": return false
         default: return true
         }
     }
@@ -828,7 +847,7 @@ public struct HookEvent {
     }
 }
 
-public struct SubagentState: Sendable {
+public struct SubagentState: Equatable, Sendable {
     public let agentId: String
     public let agentType: String
     public var status: AgentStatus = .running
@@ -860,7 +879,7 @@ public struct SubagentState: Sendable {
     }
 }
 
-public struct ToolHistoryEntry: Identifiable, Sendable {
+public struct ToolHistoryEntry: Equatable, Identifiable, Sendable {
     public let id = UUID()
     public let tool: String
     public let description: String?
@@ -877,7 +896,7 @@ public struct ToolHistoryEntry: Identifiable, Sendable {
     }
 }
 
-public struct ChatMessage: Identifiable, Sendable {
+public struct ChatMessage: Equatable, Identifiable, Sendable {
     public let id = UUID()
     public let isUser: Bool
     public let text: String

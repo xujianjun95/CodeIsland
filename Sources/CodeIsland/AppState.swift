@@ -169,6 +169,8 @@ final class AppState {
     /// Codex Desktop isn't running. See AppState+CodexAppServer.
     @ObservationIgnored
     var codexAppServerClient: CodexAppServerClient?
+    @ObservationIgnored
+    var codexDesktopQuestionSubscriptions: CodexDesktopQuestionSubscriptions?
     /// NSWorkspace launch/terminate observers tracking Codex Desktop.
     @ObservationIgnored
     var codexAppServerObservers: [NSObjectProtocol]?
@@ -176,6 +178,13 @@ final class AppState {
     /// host remains open.
     @ObservationIgnored
     nonisolated(unsafe) var codexAppServerReconnectTask: Task<Void, Never>?
+    /// Reconnects tried since an app-server connection last held: how far
+    /// the reconnect backoff has grown (`codexAppServerReconnectDelay`).
+    @ObservationIgnored
+    var codexAppServerReconnectAttempts = 0
+    /// When the current app-server connection was made.
+    @ObservationIgnored
+    var codexAppServerConnectedAt: Date?
     /// Prevent an in-flight/stale state-DB scan from recreating a thread after
     /// app-server delivered `thread/closed`.
     @ObservationIgnored
@@ -270,11 +279,19 @@ final class AppState {
             }
             if surface.isExpanded {
                 refreshClaudeUsageIfStale()
+                refreshCodexLimitsIfStale()
                 claudeQuota.noteExpanded()
             } else {
                 claudeQuota.noteCollapsed()
             }
             if surface != oldValue {
+                // Renaming a conversation in the agent does not require a new turn.
+                if surface == .sessionList {
+                    for (id, session) in sessions where Self.isAntigravityCard(session)
+                        || LocalSessionTitles(rawValue: session.source) != nil {
+                        refreshProviderTitle(for: id)
+                    }
+                }
                 followUps.surfaceChanged(surface)
             }
             if surface != .sessionList, idleSessionRemovalRequest != nil {
@@ -412,6 +429,16 @@ final class AppState {
     /// growing transcripts are only read past their last consumed offset.
     private var usageFileCache = ClaudeUsageScanner.FileCache()
 
+    /// Codex's 5h / weekly limits from its local session logs — opt-in, no
+    /// network. Read in the background on panel expansion and when a local
+    /// Codex turn ends (each turn logs fresh numbers); no resident timer.
+    var codexLimits: CodexRateLimits.Reading?
+    @ObservationIgnored private var codexLimitsReadAt: Date?
+    @ObservationIgnored private var codexLimitsReadInFlight = false
+    @ObservationIgnored private var codexLimitsFileCache = CodexRateLimits.FileCache()
+    /// An expansion right after a read reuses it.
+    static let codexLimitsMinInterval: TimeInterval = 15
+
     /// Glance completion mode: an agent finished while the pill was collapsed —
     /// light the dot instead of expanding. Cleared when the user expands the
     /// panel, with a long failsafe so a missed dot never lingers forever.
@@ -513,6 +540,19 @@ final class AppState {
     private(set) var cursorYoloReadsInFlight: Set<String> = []
     @ObservationIgnored
     private(set) var nativeAppTurnReadsInFlight: Set<String> = []
+    /// Per Google Antigravity card: the tool calls a `PreToolUse` opened and
+    /// no hook has closed, by step index; the step its permission prompt is
+    /// about while the card waits on one; the last read of its conversation
+    /// store that landed; and the cards whose store is being read. See
+    /// AppState+AntigravityToolCalls.
+    @ObservationIgnored
+    var antigravityOpenToolCalls: [String: [Int: AntigravityOpenToolCall]] = [:]
+    @ObservationIgnored
+    var antigravityPromptSteps: [String: Int] = [:]
+    @ObservationIgnored
+    var antigravityStoreReads: [String: AntigravityStoreRead] = [:]
+    @ObservationIgnored
+    var antigravityStepReadsInFlight: Set<String> = []
     /// The reads of the agents' own stores made for a known card, run off
     /// the main actor (see `SessionStoreReaders`). Inert in a test process;
     /// tests install their own.
@@ -688,7 +728,8 @@ final class AppState {
             where !processMonitor.isWatching(key)
             && session.status != .idle
             && !session.isRemote
-            && !key.hasPrefix(Self.coworkSessionPrefix) {
+            && !key.hasPrefix(Self.coworkSessionPrefix)
+            && !key.hasPrefix(GeminiDesktop.sessionPrefix) {
             let elapsed = -session.lastActivity.timeIntervalSinceNow
             let threshold: TimeInterval
             switch session.status {
@@ -702,6 +743,7 @@ final class AppState {
             }
         }
         settleCoworkCards()
+        checkAntigravityOpenToolCalls()
 
         // 2b. Some CLIs keep their parent process alive across requests, so a missed Stop hook
         // can leave the UI stuck in bare "thinking" forever after an interrupt. If we've had no
@@ -1061,6 +1103,9 @@ final class AppState {
         detachTranscriptTailer(sessionId: sessionId)
         exitingSessions.removeValue(forKey: sessionId)
         modelReadRetryAt.removeValue(forKey: sessionId)
+        antigravityOpenToolCalls.removeValue(forKey: sessionId)
+        antigravityPromptSteps.removeValue(forKey: sessionId)
+        antigravityStoreReads.removeValue(forKey: sessionId)
         subagentModelObservations.removeValue(forKey: sessionId)
         subagentModelReads.removeValue(forKey: sessionId)
         hermesStoreReads.removeValue(forKey: sessionId)
@@ -1078,11 +1123,16 @@ final class AppState {
     }
 
     /// Parent/child cards form one removal unit. Any live work or pending
-    /// interaction retains the whole connected group.
+    /// interaction retains the whole connected group. Only cards the list
+    /// shows count: the banner marks the cards it takes (#385), and "Only
+    /// list Claude Desktop sessions" leaves some out.
     var idleSessionRemovalSelection: IdleSessionRemovalSelection {
         let blocked = Set(permissionQueue.map { $0.event.sessionId ?? "default" }
             + questionQueue.map { $0.event.sessionId ?? "default" })
-        return IdleSessionRemovalPolicy.selection(sessions: sessions, blockedSessionIDs: blocked)
+        let selection = IdleSessionRemovalPolicy.selection(sessions: sessions, blockedSessionIDs: blocked)
+        guard Self.listsOnlyClaudeDesktopSessions() else { return selection }
+        let listed = listedSessionIds(desktopOnly: true)
+        return IdleSessionRemovalSelection(groups: selection.groups.filter { $0.isSubset(of: listed) })
     }
 
     func validatedIdleSessionRemovalSelection(
@@ -1355,6 +1405,42 @@ final class AppState {
         }
     }
 
+    /// Off the main thread: a stat per log file, a tail read only for logs
+    /// that grew since the last read. `delay` lets Codex finish writing the
+    /// turn's last event first: its log is written asynchronously, and a
+    /// `Stop` hook can arrive before the final `token_count` is on disk.
+    func refreshCodexLimitsIfStale(force: Bool = false, delay: TimeInterval = 0) {
+        // Off, the footer hides the line; the last reading may stay.
+        guard UserDefaults.standard.bool(forKey: SettingsKey.showCodexLimits) else { return }
+        guard !codexLimitsReadInFlight else { return }
+        if !force, let readAt = codexLimitsReadAt, Date().timeIntervalSince(readAt) < Self.codexLimitsMinInterval { return }
+        codexLimitsReadInFlight = true
+        let cacheCopy = codexLimitsFileCache
+        // The logs of the local Codex sessions on the island: a resumed one
+        // goes on writing to the folder of the day it began, which may be
+        // older than the folders the read looks through.
+        let sessionLogs = sessions.values.compactMap { s in
+            s.isCodex && !s.isRemote ? s.transcriptPath : nil
+        }
+        Task.detached(priority: .utility) {
+            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+            let homes = SessionDiscovery.codexStateRoots()
+            var cache = cacheCopy
+            let reading = CodexRateLimits.read(codexHomes: homes, sessionLogs: sessionLogs, cache: &cache)
+            let readCache = cache
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.codexLimitsReadInFlight = false
+                self.codexLimitsReadAt = Date()
+                self.codexLimitsFileCache = readCache
+                // The setting may have gone off while reading.
+                let shown = UserDefaults.standard.bool(forKey: SettingsKey.showCodexLimits) ? reading : nil
+                // An unchanged reading leaves the footer alone.
+                if self.codexLimits != shown { self.codexLimits = shown }
+            }
+        }
+    }
+
     /// Last unresolved-branch probe per session — keeps `gitBranch == nil`
     /// (non-repo cwds, SessionStart snapshot rebuilds) from probing on every event.
     private var gitBranchCheckedAt: [String: Date] = [:]
@@ -1475,6 +1561,18 @@ final class AppState {
         return defaults.bool(forKey: SettingsKey.autoExpandOnQuestion)
     }
 
+    /// Permission-only mode: the island opens by itself only for a decision —
+    /// an approval or a question. A finished turn pops no card or glance, the
+    /// launch doesn't expand it, and Smart Suppress doesn't hide the card.
+    /// The collapsed notch still shows its status, and hovering still opens
+    /// the session list.
+    nonisolated static func permissionOnlyMode(_ defaults: UserDefaults = .standard) -> Bool {
+        guard defaults.object(forKey: SettingsKey.permissionOnlyMode) != nil else {
+            return SettingsDefaults.permissionOnlyMode
+        }
+        return defaults.bool(forKey: SettingsKey.permissionOnlyMode)
+    }
+
     /// Session of a queued question the island is not showing — what the
     /// collapsed bar's question badge advertises and a click opens.
     var hiddenPendingQuestionSessionId: String? {
@@ -1499,14 +1597,28 @@ final class AppState {
         }
     }
 
+    /// May a pending approval or question card open by itself, as far as
+    /// Smart Suppress goes? In permission-only mode the card is the island's
+    /// only signal and it never takes focus, so Smart Suppress doesn't hide it.
     func shouldAutoOpenPendingSurface(
         for sessionId: String,
         isTerminalFrontmost: (SessionSnapshot) -> Bool = TerminalVisibilityDetector.isTerminalFrontmostForSession
     ) -> Bool {
-        guard UserDefaults.standard.bool(forKey: SettingsKey.smartSuppress) else { return true }
+        if Self.permissionOnlyMode() { return true }
+        return !isSmartSuppressed(sessionId: sessionId, isTerminalFrontmost: isTerminalFrontmost)
+    }
+
+    /// Smart Suppress's own answer: it is on and the session's terminal is in
+    /// front. Pushes still read this in permission-only mode — the user is
+    /// looking at the agent whether or not the island shows the card.
+    func isSmartSuppressed(
+        sessionId: String,
+        isTerminalFrontmost: (SessionSnapshot) -> Bool = TerminalVisibilityDetector.isTerminalFrontmostForSession
+    ) -> Bool {
+        guard UserDefaults.standard.bool(forKey: SettingsKey.smartSuppress) else { return false }
         guard let session = sessions[sessionId],
-              (session.termApp != nil || session.termBundleId != nil) else { return true }
-        return !isTerminalFrontmost(session)
+              (session.termApp != nil || session.termBundleId != nil) else { return false }
+        return isTerminalFrontmost(session)
     }
 
     /// Smart Suppress for a question: may its card open by itself, as far as
@@ -1532,7 +1644,7 @@ final class AppState {
     /// Fast app-level suppress check (main-thread safe, no blocking): Smart
     /// Suppress is on and the session's own terminal is in front.
     private func shouldSuppressAppLevel(for sessionId: String) -> Bool {
-        !shouldAutoOpenPendingSurface(for: sessionId)
+        isSmartSuppressed(sessionId: sessionId)
     }
 
     private func showCompletion(_ sessionId: String) {
@@ -1672,23 +1784,29 @@ final class AppState {
         }
         ESP32StatePublisher.shared.notifyDirty()
         AppleCompanionPublisher.shared.notifyDirty()
+        KeepAwakeAssertionController.shared.update(
+            working: KeepAwakePolicy.isAgentWorking(sessions: sessions)
+        )
     }
 
     private func refreshProviderTitle(for trackedSessionId: String, providerSessionId: String? = nil) {
         guard let session = sessions[trackedSessionId] else { return }
         guard !session.isRemote else { return }
 
+        let supported = SessionTitleStore.supports(provider: session.source, transcriptPath: session.transcriptPath)
         let lookupSessionId = providerSessionId ?? session.providerSessionId ?? trackedSessionId
         if let providerSessionId {
             sessions[trackedSessionId]?.providerSessionId = providerSessionId
-        } else if SessionTitleStore.supports(provider: session.source) {
+        } else if supported {
             sessions[trackedSessionId]?.providerSessionId = lookupSessionId
         }
 
-        guard SessionTitleStore.supports(provider: session.source) else { return }
+        guard supported else { return }
 
         readProviderTitle(
-            ProviderTitleLookup(sessionId: lookupSessionId, provider: session.source, cwd: session.cwd),
+            ProviderTitleLookup(
+                sessionId: lookupSessionId, provider: session.source, cwd: session.cwd,
+                transcriptPath: session.transcriptPath, claudeDesktopSessionId: session.claudeDesktopSessionId),
             for: trackedSessionId
         )
     }
@@ -1708,10 +1826,10 @@ final class AppState {
 
     /// Look a card's title up in its provider's store, off the main actor:
     /// every Claude and Codex hook asks, and the lookup reads a file (Codex's
-    /// whole thread index, the head and tail of a Claude transcript). One read
-    /// per card at a time. What a read finds is applied when it lands (unless
-    /// a newer title came from elsewhere meanwhile), then the newest lookup
-    /// asked for during it runs.
+    /// whole thread index, the Claude app's Code tab session file, the head
+    /// and tail of a Claude transcript). One read per card at a time. What a
+    /// read finds is applied when it lands (unless a newer title came from
+    /// elsewhere meanwhile), then the newest lookup asked for during it runs.
     private func readProviderTitle(_ lookup: ProviderTitleLookup, for cardId: String) {
         if providerTitleReads[cardId] != nil {
             providerTitleReads[cardId]?.next = lookup
@@ -1859,6 +1977,7 @@ final class AppState {
 
         let reduction = reduceHookEvent(sessions: &sessions, event: event, maxHistory: maxHistory,
                                         replyCompletePlaceholder: L10n.shared["reply_complete_placeholder"])
+        noteAntigravityToolCall(event, normalizedEventName: normalizedEventName, sessionId: sessionId)
         // Whose turn this was is read off the session as the event left it,
         // before the Cursor fold below can rebrand, fold or drop the card.
         let attentionSubject = AttentionSubject(sessions[sessionId])
@@ -1881,6 +2000,18 @@ final class AppState {
         if normalizedEventName == "Stop",
            let s = sessions[sessionId], s.isClaude, s.isRemote != true {
             claudeQuota.noteStop()
+        }
+        // A finished local Codex turn has logged its latest limits.
+        if normalizedEventName == "Stop",
+           let s = sessions[sessionId], s.isCodex, s.isRemote != true {
+            refreshCodexLimitsIfStale(force: true, delay: 1.5)
+            // Stop can precede the final token_count write in the local log.
+            Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                guard let self, UserDefaults.standard.bool(forKey: SettingsKey.showCodexQuota),
+                      self.collapsedQuotaAgent == .codex || self.quotaAgent == .codex else { return }
+                await self.refreshCodexQuota()
+            }
         }
         // Backfill model after metadata extraction. Hooks are inconsistent across providers,
         // so retry with a cooldown instead of giving up permanently on the first miss.
@@ -1911,7 +2042,8 @@ final class AppState {
         // was on screen and denied it ("Permission denied by hook").
         if wasWaiting {
             let keepWaiting: Set<String> = ["Notification", "SessionStart", "SessionEnd", "PreCompact"]
-            if !keepWaiting.contains(normalizedEventName) {
+            if !keepWaiting.contains(normalizedEventName),
+               !antigravityPromptOutlives(event, normalizedEventName: normalizedEventName, sessionId: sessionId) {
                 drainQuestions(
                     forSession: sessionId,
                     reason: "wasWaiting-blanket-drain-event=\(normalizedEventName)",
@@ -1919,12 +2051,23 @@ final class AppState {
                 )
                 let stillHasPermission = permissionQueue.contains { $0.event.sessionId == sessionId }
                 let stillHasQuestion = questionQueue.contains { $0.event.sessionId == sessionId }
-                if !stillHasPermission && !stillHasQuestion,
+                // A turn waiting on its question in Claude Desktop's next-step
+                // box (#418) goes on waiting through the Stop that (again)
+                // ended it there, and through a subagent's step: neither is
+                // the main thread moving on.
+                let keepsNextStepWait = sessions[sessionId]?.waitsOnNextStepQuestion == true
+                    && (reduction.facts.endedTurnAsking || event.agentId != nil)
+                if !stillHasPermission && !stillHasQuestion, !keepsNextStepWait,
                    sessions[sessionId]?.status == .waitingApproval
                     || sessions[sessionId]?.status == .waitingQuestion {
-                    sessions[sessionId]?.status = (normalizedEventName == "Stop") ? .idle : .processing
+                    // Only the session's own Stop ends its turn. A subagent's
+                    // (the StopFailure Claude Code sends in place of its
+                    // SubagentStop) ends the subagent's: the parent goes on.
+                    let endedOwnTurn = normalizedEventName == "Stop" && event.agentId == nil
+                    sessions[sessionId]?.status = endedOwnTurn ? .idle : .processing
                     sessions[sessionId]?.currentTool = nil
                     sessions[sessionId]?.toolDescription = nil
+                    sessions[sessionId]?.nextStepQuestion = nil
                 }
                 showNextPending()
             }
@@ -1968,11 +2111,7 @@ final class AppState {
             retireGrokSessionsSuperseded(bySessionStartOf: sessionId)
         }
 
-        if let provider = sessions[sessionId]?.source,
-           sessions[sessionId]?.isRemote != true,
-           SessionTitleStore.supports(provider: provider) {
-            refreshProviderTitle(for: sessionId)
-        }
+        refreshProviderTitle(for: sessionId)
 
         // If a hook just supplied (or changed) this session's transcript path, attach
         // the tailer so the next assistant append shows up in the panel immediately.
@@ -1999,11 +2138,22 @@ final class AppState {
 
         // A terminal permission prompt announced by a Notification waits
         // display-only until the next activity event clears it.
+        let promptAsk = Self.displayOnlyWaitAsk(forHookEvent: event, normalizedEventName: normalizedEventName)
+        let promptIsTheOnlySignal = promptAsk != nil
+            && Self.permissionPromptIsTheOnlySignal(source: sessions[sessionId]?.source)
         noteDisplayOnlyWait(
             sessionId: sessionId,
             was: displayOnlyWaitBefore,
-            asking: Self.displayOnlyWaitAsk(forHookEvent: event, normalizedEventName: normalizedEventName)
+            asking: promptAsk,
+            announce: promptIsTheOnlySignal
         )
+        // Nothing else will ring for it: no PermissionRequest of its own
+        // follows to be queued, so the prompt rings as the request it is.
+        if promptIsTheOnlySignal,
+           displayOnlyWaitBefore != .approval,
+           displayOnlyWaitKind(forSession: sessionId) == .approval {
+            attend(.requestRaisedElsewhere, sessionId: sessionId)
+        }
 
         scheduleSave()
         startRotationIfNeeded()
@@ -2174,6 +2324,7 @@ final class AppState {
         continuation: CheckedContinuation<Data, Never>,
         hookConnectionId: UUID? = nil
     ) {
+        let event = permissionRequestWithCachedInput(event)
         let sessionId = event.sessionId ?? "default"
         reviveRemovedSession(sessionId)
         if sessions[sessionId] == nil {
@@ -3121,8 +3272,9 @@ final class AppState {
         }
         let pending = questionQueue.remove(at: index)
         if pending.isCodexAppServer {
-            // No "skip" verb in the Codex protocol — abandon the request so the
-            // server stops waiting (it will re-prompt or fall back to its TUI).
+            // No "skip" verb in the Codex protocol: the user's skip goes out as
+            // a reply with no answers, which the model reads as questions the
+            // user left unanswered, as Codex's own "Proceed" does.
             pending.resolveCodexAppServer(nil)
         } else {
             let responseData: Data
@@ -3241,8 +3393,8 @@ final class AppState {
     /// Drain all queued questions for a specific session, deciding none: an
     /// AskUserQuestion-derived request gets no decision (its agent asks in its
     /// own prompt, as ``drainPermissions`` leaves a permission), a
-    /// notification question returns empty, and a Codex app-server request is
-    /// abandoned.
+    /// notification question returns empty, and a Codex app-server request
+    /// gets no reply at all.
     private func drainQuestions(
         forSession sessionId: String,
         reason: String = "unknown",
@@ -3251,8 +3403,12 @@ final class AppState {
         questionQueue.removeAll { item in
             guard item.event.sessionId == sessionId, matches(item.event) else { return false }
             if item.isCodexAppServer {
-                // Abandon the Codex app-server request so the server stops waiting.
-                item.resolveCodexAppServer(nil)
+                // Any reply settles a Codex app-server request for every client
+                // of the app-server, Codex Desktop's own question view included,
+                // and one with no answers tells the model the user had none. The
+                // island dropping the card is no answer, so it sends nothing and
+                // the question stays open in Codex.
+                log.notice("⚠️ question dropped, no reply reason=drainQuestions(\(reason, privacy: .public)) session=\(sessionId, privacy: .public) tool=requestUserInput")
             } else if item.isFromPermission {
                 log.notice("⚠️ permission dropped, no decision reason=drainQuestions(\(reason, privacy: .public)) session=\(sessionId, privacy: .public) tool=AskUserQuestion")
                 item.resolution.resumeHook(returning: Self.noDecisionAnswer)
@@ -3449,6 +3605,19 @@ final class AppState {
         SessionPersistence.save(sessions)
     }
 
+    /// Gemini exposes conversation titles to Accessibility. Only an unambiguous
+    /// title can reconnect a restored card to the next observation.
+    var geminiConversationIDsByTitle: [String: String] {
+        let conversations = sessions.compactMap { id, session -> (title: String, id: String)? in
+            guard id.hasPrefix(GeminiDesktop.conversationSessionPrefix),
+                  session.source == "gemini", session.termBundleId == GeminiDesktop.bundleID,
+                  let title = session.sessionTitle, !title.isEmpty else { return nil }
+            return (title, id)
+        }
+        return Dictionary(grouping: conversations, by: \.title)
+            .compactMapValues { $0.count == 1 ? $0.first?.id : nil }
+    }
+
     func restoreSessions() {
         restoreSessions(from: SessionPersistence.load())
         SessionPersistence.clear()
@@ -3456,35 +3625,30 @@ final class AppState {
 
     func restoreSessions(from persisted: [PersistedSession]) {
         let cutoff = Date().addingTimeInterval(-30 * 60) // 30 minutes
-        let recent = persisted.filter { $0.lastActivity > cutoff }
-            .sorted { $0.lastActivity > $1.lastActivity }
-        for p in recent {
+        // Two saved keys can now resolve to the same Desktop card. Prefer the
+        // latest snapshot regardless of their order in the persisted file.
+        for p in persisted.sorted(by: { $0.lastActivity > $1.lastActivity }) where p.lastActivity > cutoff {
             guard let source = SessionSnapshot.normalizedSupportedSource(p.source) else { continue }
-            var termBundleId = p.termBundleId
-            var providerSessionId = p.providerSessionId
-            // Older hooks could store Desktop transcripts under a raw CLI key.
-            if source == "codex", termBundleId == nil, p.termApp == nil, p.ttyPath == nil,
-               UUID(uuidString: p.sessionId) != nil,
-               providerSessionId == nil || providerSessionId == p.sessionId,
-               let path = p.transcriptPath,
-               CodexDiscovery.codexTranscriptOrigin(path: path, allowImplicitDesktop: false) == .desktop {
-                termBundleId = Self.codexAppBundleId
-                providerSessionId = p.sessionId
-            }
+            let isGeminiConversation = source == "gemini" && p.termBundleId == GeminiDesktop.bundleID
+                && p.sessionId.hasPrefix(GeminiDesktop.conversationSessionPrefix)
             let restoredSessionId = CodexDiscovery.canonicalRestoredCodexSessionId(
                 sessionId: p.sessionId,
                 source: source,
-                providerSessionId: providerSessionId,
-                termBundleId: termBundleId
+                providerSessionId: p.providerSessionId,
+                termBundleId: p.termBundleId,
+                transcriptPath: p.transcriptPath
             )
             guard sessions[restoredSessionId] == nil else { continue }
+            if restoredSessionId != p.sessionId {
+                log.debug("Restoring legacy Codex Desktop card under its canonical key")
+            }
             var snapshot = SessionSnapshot(startTime: p.startTime)
             snapshot.cwd = p.cwd
             snapshot.source = source
             snapshot.model = p.model
             snapshot.sessionTitle = p.sessionTitle
             snapshot.sessionTitleSource = p.sessionTitleSource
-            snapshot.providerSessionId = providerSessionId
+            snapshot.providerSessionId = p.providerSessionId
             snapshot.lastUserPrompt = p.lastUserPrompt
             snapshot.lastAssistantMessage = p.lastAssistantMessage
             if let prompt = p.lastUserPrompt {
@@ -3497,15 +3661,19 @@ final class AppState {
             snapshot.itermSessionId = p.itermSessionId
             snapshot.ttyPath = p.ttyPath
             snapshot.kittyWindowId = p.kittyWindowId
+            snapshot.kittyListenOn = p.kittyListenOn
             snapshot.tmuxPane = p.tmuxPane
             snapshot.tmuxClientTty = p.tmuxClientTty
             snapshot.tmuxEnv = p.tmuxEnv
-            snapshot.termBundleId = termBundleId
+            snapshot.termBundleId = source == "codex" && restoredSessionId.hasPrefix(Self.codexAppSessionPrefix)
+                ? Self.codexAppBundleId : p.termBundleId
             snapshot.cmuxSurfaceId = p.cmuxSurfaceId
             snapshot.cmuxWorkspaceId = p.cmuxWorkspaceId
             snapshot.zellijPaneId = p.zellijPaneId
             snapshot.zellijSessionName = p.zellijSessionName
             snapshot.weztermPaneId = p.weztermPaneId
+            snapshot.ternPaneId = p.ternPaneId
+            snapshot.ternWindowKey = p.ternWindowKey
             snapshot.herdrPaneId = p.herdrPaneId
             snapshot.herdrSocketPath = p.herdrSocketPath
             snapshot.herdrBinaryPath = p.herdrBinaryPath
@@ -3542,6 +3710,7 @@ final class AppState {
             // Keep Cursor Task tombstones / foldable orphans so applyCursor… can still
             // honor closedSubagentIds after relaunch (otherwise merge can revive them).
             if snapshot.cliPid == nil && snapshot.status == .idle && snapshot.lastUserPrompt == nil,
+               !(isGeminiConversation && snapshot.sessionLabel != nil),
                !Self.shouldKeepRestoredIdleCursorSession(
                 source: source,
                 sessionId: restoredSessionId,
@@ -3829,7 +3998,7 @@ final class AppState {
             } else {
                 session.cliPid = info.pid
             }
-            session.providerSessionId = SessionTitleStore.supports(provider: info.source)
+            session.providerSessionId = SessionTitleStore.supports(provider: info.source, transcriptPath: info.transcriptPath)
                 ? (info.providerSessionId ?? info.sessionId)
                 : nil
             if let last = info.recentMessages.last(where: { $0.isUser }) {
@@ -4631,6 +4800,7 @@ final class AppState {
                 child.itermSessionId = child.itermSessionId ?? parent.session.itermSessionId
                 child.ttyPath = child.ttyPath ?? parent.session.ttyPath
                 child.kittyWindowId = child.kittyWindowId ?? parent.session.kittyWindowId
+                child.kittyListenOn = child.kittyListenOn ?? parent.session.kittyListenOn
                 child.tmuxPane = child.tmuxPane ?? parent.session.tmuxPane
                 child.tmuxClientTty = child.tmuxClientTty ?? parent.session.tmuxClientTty
                 child.tmuxEnv = child.tmuxEnv ?? parent.session.tmuxEnv
@@ -4736,6 +4906,7 @@ final class AppState {
                 child.itermSessionId = child.itermSessionId ?? parent.session.itermSessionId
                 child.ttyPath = child.ttyPath ?? parent.session.ttyPath
                 child.kittyWindowId = child.kittyWindowId ?? parent.session.kittyWindowId
+                child.kittyListenOn = child.kittyListenOn ?? parent.session.kittyListenOn
                 child.tmuxPane = child.tmuxPane ?? parent.session.tmuxPane
                 child.tmuxClientTty = child.tmuxClientTty ?? parent.session.tmuxClientTty
                 child.tmuxEnv = child.tmuxEnv ?? parent.session.tmuxEnv

@@ -101,38 +101,39 @@ final class AppStateCodexSubsessionTests: XCTestCase {
         )
     }
 
-    func testRestoreCoalescesMisclassifiedDesktopCardAndPreservesCLI() throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let threadId = UUID().uuidString
-        let desktopKey = "codexapp:" + threadId
-        let transcript = directory.appendingPathComponent("desktop.jsonl")
-        try #"{"type":"session_meta","payload":{"originator":"Codex Desktop","source":"vscode"}}"#
-            .write(to: transcript, atomically: true, encoding: .utf8)
+    func testRestoreCollapsesOldAperitifDuplicateAndKeepsLatestCard() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        defer { SessionPersistence.clear() }
+        let desktopPath = dir.appendingPathComponent("desktop.jsonl")
+        let cliPath = dir.appendingPathComponent("cli.jsonl")
+        try (#"{"type":"session_meta","payload":{"id":"desktop-thread","originator":"Codex Desktop","source":"vscode"}}"# + "\n")
+            .write(to: desktopPath, atomically: true, encoding: .utf8)
+        try (#"{"type":"session_meta","payload":{"id":"cli-thread","originator":"codex_cli_rs","source":"cli"}}"# + "\n")
+            .write(to: cliPath, atomically: true, encoding: .utf8)
 
-        var desktop = SessionSnapshot()
-        desktop.source = "codex"
-        desktop.providerSessionId = threadId
-        desktop.transcriptPath = transcript.path
-        desktop.lastUserPrompt = "Desktop prompt"
+        var oldHook = SessionSnapshot()
+        oldHook.source = "codex"
+        oldHook.transcriptPath = desktopPath.path
+        oldHook.providerSessionId = "desktop-thread"
+        oldHook.lastUserPrompt = "Latest prompt"
+        var desktop = oldHook
         desktop.termBundleId = AppState.codexAppBundleId
-        var duplicate = desktop
-        duplicate.termBundleId = nil
-        duplicate.lastActivity = desktop.lastActivity.addingTimeInterval(1)
-
-        var cli = duplicate
+        desktop.lastActivity = oldHook.lastActivity.addingTimeInterval(-5)
+        desktop.lastUserPrompt = "Older prompt"
+        var cli = oldHook
+        cli.transcriptPath = cliPath.path
         cli.providerSessionId = "cli-thread"
-        cli.transcriptPath = nil
-        SessionPersistence.save([desktopKey: desktop, threadId: duplicate, "cli-thread": cli],
-                                directory: directory.path)
+        SessionPersistence.save([
+            "desktop-thread": oldHook, "codexapp:desktop-thread": desktop, "cli-thread": cli,
+        ])
 
         let appState = AppState()
-        appState.restoreSessions(from: SessionPersistence.load(directory: directory.path))
-        XCTAssertEqual(Set(appState.sessions.keys), [desktopKey, "cli-thread"])
-        XCTAssertEqual(appState.sessions[desktopKey].flatMap {
-            TerminalActivator.codexDesktopThreadLink(for: $0)?.absoluteString
-        }, "codex://threads/" + threadId)
+        appState.restoreSessions()
+        XCTAssertEqual(Set(appState.sessions.keys), ["codexapp:desktop-thread", "cli-thread"])
+        XCTAssertEqual(appState.sessions["codexapp:desktop-thread"]?.lastUserPrompt, "Latest prompt")
+        XCTAssertEqual(appState.sessions["codexapp:desktop-thread"]?.termBundleId, AppState.codexAppBundleId)
     }
 
     func testSequentialDesktopRolloutAndDatabaseScansKeepOneCardAndRejectStaleStatus() {
