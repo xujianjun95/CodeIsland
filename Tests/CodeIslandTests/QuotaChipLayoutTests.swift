@@ -5,6 +5,16 @@ import XCTest
 import CodeIslandCore
 
 final class QuotaChipLayoutTests: XCTestCase {
+    func testReopeningRetainedCodexListRestartsQuotaRead() {
+        let closed = CodexQuotaRefreshMode.resolve(enabled: true, compact: .codex, footer: .codex, expanded: false)
+        let opened = CodexQuotaRefreshMode.resolve(enabled: true, compact: .codex, footer: .codex, expanded: true)
+        XCTAssertEqual(closed, .compact)
+        XCTAssertEqual(opened, .expanded)
+        XCTAssertNotEqual(closed, opened, "面板复用时，展开仍须重新触发额度读取")
+        XCTAssertEqual(CodexQuotaRefreshMode.resolve(enabled: false, compact: .codex, footer: .codex, expanded: true), .inactive)
+        XCTAssertEqual(CodexQuotaRefreshMode.resolve(enabled: true, compact: nil, footer: .grok, expanded: true), .inactive)
+    }
+
     // 14" MacBook Pro-ish: 27pt mascot → 41pt wings, ~185pt notch.
     private let mascot: CGFloat = 27
     private var wing: CGFloat { mascot + 14 }

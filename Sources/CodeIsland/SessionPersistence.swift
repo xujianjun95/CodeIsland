@@ -110,14 +110,12 @@ enum SessionPersistence {
         !session.isRemote && !sessionId.hasPrefix(AppState.coworkSessionPrefix)
     }
 
-    /// The title source as the file keeps it: one CodeIsland 1.0.41 and
-    /// older can read too. Theirs stop at `claudeAiTitle`, and an entry
-    /// with a source they don't know is one they can't decode, so a
-    /// downgrade dropped every Code-tab card titled by the Claude app. None
-    /// is written for that one: the title itself is kept, and restore looks
-    /// its source up again with the title (`refreshProviderTitle`).
+    /// Keep titles but omit source values older builds cannot decode.
     static func persistedTitleSource(_ source: SessionTitleSource?) -> SessionTitleSource? {
-        source == .claudeDesktopTitle ? nil : source
+        switch source {
+        case .claudeDesktopTitle, .antigravityConversationTitle, .localSessionTitle: return nil
+        case .codexThreadName, .claudeCustomTitle, .claudeAiTitle, nil: return source
+        }
     }
 
     /// The most of a prompt or reply the file keeps: plenty for the card it

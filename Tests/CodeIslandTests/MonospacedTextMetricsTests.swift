@@ -55,6 +55,7 @@ final class MonospacedTextMetricsTests: XCTestCase {
             for contentSize in 10...16 {
                 let size = CompactSessionRowMetrics.statusFontSize(CGFloat(contentSize))
                 let column = CompactSessionRowMetrics.statusColumnWidth(fontSize: size)
+                    - CompactSessionRowMetrics.dotDiameter - CompactSessionRowMetrics.dotSpacing
                 var widest: CGFloat = 0
                 for word in SessionCardStatus.allCases.map(\.label) {
                     let drawn = try appKitWidth(word, size)

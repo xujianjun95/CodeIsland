@@ -28,15 +28,15 @@ enum OpenCodeDiscovery {
         }
     }
 
-    static func openCodeDatabasePath() -> String {
-        FileManager.default.homeDirectoryForCurrentUser
+    static func openCodeDatabasePath(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
+        home
             .appendingPathComponent(".local/share/opencode/opencode.db").path
     }
 
     /// MiMo Code keeps OpenCode's SQLite layout under its own name; release
     /// builds (channels latest / beta / prod) write `mimocode.db`.
-    static func mimoDatabasePath() -> String {
-        FileManager.default.homeDirectoryForCurrentUser
+    static func mimoDatabasePath(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String {
+        home
             .appendingPathComponent(".local/share/mimocode/mimocode.db").path
     }
 

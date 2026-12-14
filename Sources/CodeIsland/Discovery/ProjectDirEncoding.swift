@@ -15,6 +15,10 @@ extension String {
         return result
     }
 
+    func codeBuddyProjectDirEncoded() -> String {
+        trimmingCharacters(in: CharacterSet(charactersIn: "/")).replacingOccurrences(of: "/", with: "-")
+    }
+
     func appProjectDirEncoded() -> String {
         let encoded = claudeProjectDirEncoded()
         if encoded.hasPrefix("-") {

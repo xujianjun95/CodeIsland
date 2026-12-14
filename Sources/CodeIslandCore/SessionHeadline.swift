@@ -2,8 +2,8 @@ import Foundation
 
 /// What a session card leads with.
 ///
-/// By default a card leads with the project folder and appends the session
-/// title (`#title`). With "Show project name" off — screen sharing, demos,
+/// By default a card leads with the project folder and shows the session
+/// title below it. With "Show project name" off — screen sharing, demos,
 /// client work — no folder name may appear on the card, so the title moves
 /// into the lead slot, and a session without a title falls back to the agent's
 /// name rather than to the folder it was supposed to hide.
@@ -19,7 +19,7 @@ public struct SessionHeadline: Equatable, Sendable {
 
     public let text: String
     public let kind: Kind
-    /// Session title rendered after the lead as `#title`; nil when the title
+    /// Session title rendered below the lead; nil when the title
     /// already *is* the lead.
     public let trailingSessionLabel: String?
 

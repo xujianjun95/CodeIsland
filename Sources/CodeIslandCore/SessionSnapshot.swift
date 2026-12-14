@@ -2,6 +2,8 @@ import Foundation
 
 public enum SessionTitleSource: String, Sendable, Codable {
     case codexThreadName
+    case antigravityConversationTitle
+    case localSessionTitle
     case claudeCustomTitle
     case claudeAiTitle
     /// The Claude desktop app's Code tab title for the session.

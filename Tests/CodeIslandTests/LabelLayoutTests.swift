@@ -136,9 +136,9 @@ final class LabelLayoutTests: XCTestCase {
         for fontSize in 10...16 {
             let size = CGFloat(fontSize)
             let line = SessionIdentityLine(
-                session: Self.overflowingSession(), sessionId: "cardwidth-overflow",
+                session: Self.overflowingSession(),
                 projectFontSize: size + 2, projectColor: .white, sessionFontSize: size,
-                sessionColor: .white, dividerColor: .white
+                sessionColor: .white
             )
             let minimum = measure(line, 0).width
             let ideal = measure(line, nil).width

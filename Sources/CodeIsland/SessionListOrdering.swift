@@ -82,7 +82,7 @@ enum SessionCardStatus: Equatable, CaseIterable {
 
     var label: String { L10n.shared[labelKey] }
 
-    /// Chip text and edge-rail colour. Every one reads at ≥ 4.5:1 on the
+    /// Status label colour. Every one reads at ≥ 4.5:1 on the
     /// card's near-black fill.
     var color: Color {
         switch self {
@@ -95,15 +95,7 @@ enum SessionCardStatus: Equatable, CaseIterable {
         }
     }
 
-    /// The rail is quieter than the chip for the resting states, so a list of
-    /// finished sessions doesn't read as a column of alerts.
-    var railColor: Color {
-        switch self {
-        case .done: return Palette.ink(0.28)
-        case .idle: return Palette.ink(0.16)
-        default: return color
-        }
-    }
+    var showsActivityDot: Bool { self == .working || self == .thinking }
 
     /// Sort tier: what needs you, then what is working, then the rest.
     var tier: Int {
@@ -379,13 +371,16 @@ enum CompactSessionRowMetrics {
         max(8.5, contentFontSize - 2)
     }
 
+    static let dotDiameter: CGFloat = 5
+    static let dotSpacing: CGFloat = 4
+
     /// Width of the status-word column: the widest word in the current
     /// language, so the words line up in a column whatever the language.
     static func statusColumnWidth(fontSize: CGFloat) -> CGFloat {
         let widest = SessionCardStatus.allCases
             .map { MonospacedTextMetrics.width(of: $0.label, fontSize: fontSize) }
             .max() ?? 0
-        return (widest + 2).rounded(.up)
+        return (widest + dotDiameter + dotSpacing + 2).rounded(.up)
     }
 
     /// Most the project column takes: ~16 characters at the default size,

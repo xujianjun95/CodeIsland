@@ -50,7 +50,7 @@ enum FlatStoreDiscovery {
     private static func codeBuddyTranscriptPath(sessionId: String, cwd: String?) -> String? {
         guard let cwd else { return nil }
         let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codebuddy/projects/\(cwd.appProjectDirEncoded())/\(sessionId).jsonl").path
+            .appendingPathComponent(".codebuddy/projects/\(cwd.codeBuddyProjectDirEncoded())/\(sessionId).jsonl").path
         return FileManager.default.fileExists(atPath: path) ? path : nil
     }
 
@@ -113,7 +113,7 @@ enum FlatStoreDiscovery {
             pids: AgentProcessFinder.findCodeBuddyPids(candidatePids: candidatePids),
             basePath: "\(home)/.codebuddy/projects",
             source: "codebuddy",
-            projectEncoder: { $0.appProjectDirEncoded() },
+            projectEncoder: { $0.codeBuddyProjectDirEncoded() },
             transcriptReader: { readRecentFromCodeBuddyTranscript(path: $0) }
         )
     }

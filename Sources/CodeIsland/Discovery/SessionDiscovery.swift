@@ -73,7 +73,7 @@ enum SessionDiscovery {
                 sessionId: sessionId,
                 cwd: session.cwd,
                 basePath: FileManager.default.homeDirectoryForCurrentUser.path + "/.codebuddy/projects",
-                projectEncoder: { $0.appProjectDirEncoded() },
+                projectEncoder: { $0.codeBuddyProjectDirEncoded() },
                 reader: FlatStoreDiscovery.readRecentFromCodeBuddyTranscript(path:)
             )
         case "codex":

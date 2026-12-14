@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import CodeIslandCore
 
 struct ResolvedSessionTitle: Sendable, Equatable {
@@ -7,12 +8,15 @@ struct ResolvedSessionTitle: Sendable, Equatable {
 }
 
 enum SessionTitleStore {
-    static func supports(provider: String) -> Bool {
+    static func supports(provider: String, transcriptPath: String? = nil) -> Bool {
         switch provider {
-        case "codex", "claude":
+        case "gemini":
+            // agy can inherit Gemini hooks, but Gemini Desktop owns its own titles.
+            return transcriptPath?.contains("/.system_generated/") == true
+        case "codex", "claude", "google-antigravity":
             return true
         default:
-            return false
+            return LocalSessionTitles(rawValue: provider) != nil
         }
     }
 
@@ -25,6 +29,8 @@ enum SessionTitleStore {
         desktopTitles: ClaudeDesktopTitles = .shared
     ) -> ResolvedSessionTitle? {
         switch provider {
+        case "google-antigravity", "gemini":
+            return antigravityTitle(sessionId: sessionId, provider: provider, transcriptPath: transcriptPath)
         case "codex":
             guard let title = codexThreadName(sessionId: sessionId) else { return nil }
             return ResolvedSessionTitle(title: title, source: .codexThreadName)
@@ -37,16 +43,61 @@ enum SessionTitleStore {
             }
             return claudeTitle(sessionId: sessionId, cwd: cwd, transcriptPath: transcriptPath)
         default:
-            return nil
+            guard let title = LocalSessionTitles(rawValue: provider)?.read(
+                id: sessionId, cwd: cwd, transcriptPath: transcriptPath
+            ) else { return nil }
+            return ResolvedSessionTitle(title: title, source: .localSessionTitle)
         }
     }
 
-    static func codexThreadName(sessionId: String) -> String? {
-        // Each Codex root (CODEX_HOME / account) keeps its own thread index.
-        for root in SessionDiscovery.codexStateRoots() {
-            let path = root + "/session_index.jsonl"
-            guard let contents = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
-            if let title = try? codexThreadName(sessionId: sessionId, indexContents: contents) {
+    static func antigravityTitle(
+        sessionId: String, provider: String, transcriptPath: String?,
+        geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini")
+    ) -> ResolvedSessionTitle? {
+        guard UUID(uuidString: sessionId) != nil else { return nil }
+        let roots = ["antigravity", "antigravity-cli", "antigravity-ide"].map {
+            geminiRoot.appendingPathComponent($0)
+        }
+        let candidates: [URL]
+        if let path = transcriptPath, !path.isEmpty {
+            guard let root = roots.first(where: {
+                path.hasPrefix($0.path + "/brain/" + sessionId + "/.system_generated/")
+            }) else { return nil }
+            candidates = [root]
+        } else {
+            guard provider == "google-antigravity" else { return nil }
+            candidates = roots
+        }
+        for root in candidates {
+            let path = root.appendingPathComponent("conversation_summaries.db").path
+            if let title = lookup(path, sql: "SELECT title FROM conversation_summaries WHERE conversation_id = ?1", id: sessionId) {
+                return ResolvedSessionTitle(title: title, source: .antigravityConversationTitle)
+            }
+        }
+        return nil
+    }
+
+    static func lookup(_ path: String, sql: String, id: String) -> String? {
+        guard !id.isEmpty, !id.utf8.contains(0) else { return nil }
+        return SQLiteReader.withSQLiteDatabase(at: path) { db in
+            guard let statement = SQLiteReader.prepareSQLiteStatement(db: db, sql: sql) else { return nil }
+            defer { sqlite3_finalize(statement) }
+            SQLiteReader.bindSQLiteText(id, to: statement, index: 1)
+            guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+            return SQLiteReader.nonEmptySQLiteColumnString(statement, index: 0)
+        }
+    }
+
+    static func codexThreadName(sessionId: String, roots: [String] = SessionDiscovery.codexStateRoots()) -> String? {
+        for root in roots {
+            if let contents = try? String(contentsOfFile: root + "/session_index.jsonl", encoding: .utf8),
+               let title = try? codexThreadName(sessionId: sessionId, indexContents: contents) {
+                return title
+            }
+        }
+        // threads.title can contain the opening prompt. Only read the sidebar name.
+        for root in roots {
+            if let title = lookup(root + "/state_5.sqlite", sql: "SELECT name FROM threads WHERE id = ?1", id: sessionId) {
                 return title
             }
         }
@@ -97,7 +148,12 @@ enum SessionTitleStore {
         } else {
             path = nil
         }
-        guard let path, let handle = FileHandle(forReadingAtPath: path) else {
+        guard let path else { return nil }
+        return transcriptTitle(at: path, sessionId: sessionId)
+    }
+
+    static func transcriptTitle(at path: String, sessionId: String) -> ResolvedSessionTitle? {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
             return nil
         }
         defer { handle.closeFile() }
@@ -116,14 +172,9 @@ enum SessionTitleStore {
             tailData = headData
         }
 
-        guard let head = String(data: headData, encoding: .utf8),
-              let tail = String(data: tailData, encoding: .utf8)
-        else {
-            return nil
-        }
-
-        let tailTitles = latestClaudeTitles(in: tail)
-        let headTitles = latestClaudeTitles(in: head)
+        // The byte boundary can split a multibyte character on an unrelated line.
+        let tailTitles = latestClaudeTitles(in: String(decoding: tailData, as: UTF8.self), sessionId: sessionId)
+        let headTitles = latestClaudeTitles(in: String(decoding: headData, as: UTF8.self), sessionId: sessionId)
 
         if let customTitle = tailTitles.custom ?? headTitles.custom {
             return ResolvedSessionTitle(title: customTitle, source: .claudeCustomTitle)
@@ -134,13 +185,14 @@ enum SessionTitleStore {
         return nil
     }
 
-    private static func latestClaudeTitles(in contents: String) -> (custom: String?, ai: String?) {
+    private static func latestClaudeTitles(in contents: String, sessionId: String) -> (custom: String?, ai: String?) {
         var latestCustomTitle: String?
         var latestAiTitle: String?
 
         for line in contents.split(whereSeparator: \.isNewline) {
             guard let data = String(line).data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (json["sessionId"] as? String ?? sessionId) == sessionId,
                   let type = json["type"] as? String
             else {
                 continue

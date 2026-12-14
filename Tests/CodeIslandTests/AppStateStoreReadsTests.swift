@@ -27,6 +27,49 @@ final class AppStateStoreReadsTests: XCTestCase {
         return appState
     }
 
+    func testOpeningListRefreshesLocalAntigravityTitleAfterRename() async throws {
+        let state = appStateReadingNothing()
+        var session = SessionSnapshot(startTime: Date())
+        session.source = "google-antigravity"
+        session.sessionTitle = "原名"
+        state.sessions["local"] = session
+        session.remoteHostId = "remote"
+        state.sessions["remote"] = session
+        state.storeReaders.title = { lookup in
+            ResolvedSessionTitle(title: "改名后", source: .antigravityConversationTitle)
+        }
+        state.surface = .sessionList
+        await waitUntil("展开列表后应同步本机会话标题") {
+            state.sessions["local"]?.sessionTitle == "改名后"
+        }
+        XCTAssertEqual(state.sessions["remote"]?.sessionTitle, "原名")
+    }
+
+    func testOpeningListRefreshesOnlyLocalAgentNames() async throws {
+        let state = appStateReadingNothing()
+        let providers = ["cursor", "cursor-cli", "grok", "workbuddy", "codebuddy", "codybuddycn",
+                         "qoder", "qoder-cli", "kiro", "zcode", "opencode", "mimo"]
+        for provider in providers {
+            var session = SessionSnapshot(startTime: Date())
+            session.source = provider
+            session.sessionTitle = "原名"
+            session.providerSessionId = "original-" + provider
+            state.sessions[provider] = session
+            session.remoteHostId = "remote"
+            state.sessions["remote-" + provider] = session
+        }
+        state.storeReaders.title = { lookup in
+            ResolvedSessionTitle(title: lookup.sessionId, source: .localSessionTitle)
+        }
+        state.surface = .sessionList
+        await waitUntil("展开列表后应按原会话 ID 同步标题") {
+            providers.allSatisfy { state.sessions[$0]?.sessionTitle == "original-" + $0 }
+        }
+        for provider in providers {
+            XCTAssertEqual(state.sessions["remote-" + provider]?.sessionTitle, "原名")
+        }
+    }
+
     func testProviderTitleIsReadOffTheMainActorAndTheNewestLookupLands() async throws {
         let appState = appStateReadingNothing()
         let probe = StoreReadProbe()

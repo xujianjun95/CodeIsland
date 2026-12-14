@@ -20,8 +20,7 @@ struct ProviderTitleLookup: Sendable {
 /// a test process reads nothing (`inert`) unless a test installs readers
 /// (`AppState.storeReaders`).
 struct SessionStoreReaders: Sendable {
-    /// The card's title in its provider's store (Codex's thread index, the
-    /// Claude app's Code tab title, a Claude transcript's custom / AI title).
+    /// The card’s title in its provider’s local store.
     var title: @Sendable (_ lookup: ProviderTitleLookup) -> ResolvedSessionTitle?
     /// The model the card's transcript or session store records.
     var model: @Sendable (_ sessionId: String, _ session: SessionSnapshot) -> String?
