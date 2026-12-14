@@ -747,7 +747,12 @@ private struct CompactLeftWing: View {
     var body: some View {
         HStack(spacing: 6) {
             if expanded {
-                AppLogoView(size: 36, showBackground: false)
+                Text("Codeisland·JJ")
+                    .font(.system(size: 11, weight: .medium, design: .serif))
+                    .foregroundStyle(Palette.ink(0.85))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.leading, 4)
                 if appState.sessions.count > 1 {
                     SessionGroupingTabs(mode: $groupingMode)
                 }
