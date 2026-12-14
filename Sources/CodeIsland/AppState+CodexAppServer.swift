@@ -580,8 +580,6 @@ extension AppState {
                 snapshot.status = .waitingQuestion
             } else {
                 snapshot.status = .running
-                snapshot.currentTool = nil
-                snapshot.toolDescription = nil
             }
         case "idle":
             snapshot.status = .idle

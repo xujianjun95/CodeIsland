@@ -5080,10 +5080,25 @@ private struct SessionCard: View, Equatable {
     var compactStatusWidth: CGFloat = 64
     /// The remove-idle banner is up and would take this card.
     var markedForRemoval = false
+    private struct HeldLiveTool: Equatable {
+        let name: String
+        let detail: String?
+        let shownAt: TimeInterval
+    }
+
+    private struct LiveToolSignature: Equatable {
+        let name: String?
+        let detail: String?
+    }
+
+    private static let minimumToolHoldDuration: TimeInterval = 1.5
+
     @State private var hovering = false
     @State private var failureShakeOffset: CGFloat = 0
     @State private var jumpValidationTask: Task<Void, Never>?
     @State private var showApprovalDetails = false
+    @State private var heldLiveTool: HeldLiveTool?
+    @State private var toolHoldTask: Task<Void, Never>?
     @AppStorage(SettingsKey.contentFontSize) private var contentFontSize = SettingsDefaults.contentFontSize
     @AppStorage(SettingsKey.aiMessageLines) private var aiMessageLines = SettingsDefaults.aiMessageLines
     @AppStorage(SettingsKey.showAgentDetails) private var showAgentDetails = SettingsDefaults.showAgentDetails
@@ -5156,6 +5171,63 @@ private struct SessionCard: View, Equatable {
         return tool
     }
 
+    private var liveToolSignature: LiveToolSignature {
+        LiveToolSignature(name: liveToolName, detail: liveToolName != nil ? session.toolDescription : nil)
+    }
+
+    /// Keeps fast-finishing tools visible briefly while the card is still working/thinking,
+    /// so back-to-back or short commands don't flicker away in half a second.
+    private var displayedTool: (name: String, detail: String?)? {
+        if let live = liveToolName {
+            return (live, session.toolDescription)
+        }
+        guard cardStatus == .working || cardStatus == .thinking, let held = heldLiveTool else {
+            return nil
+        }
+        return (held.name, held.detail)
+    }
+
+    private func syncLiveToolHold() {
+        if let live = liveToolName {
+            toolHoldTask?.cancel()
+            toolHoldTask = nil
+            let detail = session.toolDescription
+            if heldLiveTool?.name != live || heldLiveTool?.detail != detail {
+                heldLiveTool = HeldLiveTool(
+                    name: live,
+                    detail: detail,
+                    shownAt: ProcessInfo.processInfo.systemUptime
+                )
+            }
+            return
+        }
+
+        guard cardStatus == .working || cardStatus == .thinking, let held = heldLiveTool else {
+            clearLiveToolHold()
+            return
+        }
+
+        let elapsed = ProcessInfo.processInfo.systemUptime - held.shownAt
+        let remaining = Self.minimumToolHoldDuration - elapsed
+        guard remaining > 0 else {
+            clearLiveToolHold()
+            return
+        }
+        guard toolHoldTask == nil else { return }
+        toolHoldTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(remaining))
+            guard !Task.isCancelled else { return }
+            heldLiveTool = nil
+            toolHoldTask = nil
+        }
+    }
+
+    private func clearLiveToolHold() {
+        toolHoldTask?.cancel()
+        toolHoldTask = nil
+        if heldLiveTool != nil { heldLiveTool = nil }
+    }
+
     var body: some View {
         Group {
             if isCompactRow {
@@ -5169,11 +5241,14 @@ private struct SessionCard: View, Equatable {
         .contentShape(Rectangle())
         .onTapGesture { handleSessionClick() }
         .onHover { h in withAnimation(NotchAnimation.micro) { hovering = h } }
+        .onChange(of: liveToolSignature, initial: true) { _, _ in syncLiveToolHold() }
+        .onChange(of: cardStatus) { _, _ in syncLiveToolHold() }
         .onPanelContentHidden {
             if let task = jumpValidationTask {
                 task.cancel()
                 jumpValidationTask = nil
             }
+            clearLiveToolHold()
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
             withTransaction(transaction) {
@@ -5185,6 +5260,7 @@ private struct SessionCard: View, Equatable {
         .onDisappear {
             jumpValidationTask?.cancel()
             jumpValidationTask = nil
+            clearLiveToolHold()
         }
     }
 
@@ -5320,7 +5396,7 @@ private struct SessionCard: View, Equatable {
     /// Chat history + live status.
     @ViewBuilder
     private var chatAndLiveRows: some View {
-        let live = liveToolName
+        let live = displayedTool
         if !session.recentMessages.isEmpty || live != nil {
             VStack(alignment: .leading, spacing: 3) {
                 // Chat messages (detailed mode only)
@@ -5344,17 +5420,17 @@ private struct SessionCard: View, Equatable {
 
                 // What the agent is doing right now.
                 if let live {
-                    liveToolRow(live)
+                    liveToolRow(live.name, detail: live.detail)
                 }
             }
         }
     }
 
     @ViewBuilder
-    private func liveToolRow(_ tool: String) -> some View {
+    private func liveToolRow(_ tool: String, detail: String?) -> some View {
         HStack(alignment: .center, spacing: 6) {
             SessionToolChip(tool: tool, color: cardStatus.color, fontSize: fontSize)
-            if let detail = session.toolDescription, !detail.isEmpty {
+            if let detail, !detail.isEmpty {
                 MorphText(
                     text: detail,
                     font: .system(size: fontSize, design: .monospaced),
@@ -5630,10 +5706,10 @@ private struct SessionCard: View, Equatable {
             if let prompt = session.lastUserPrompt {
                 SessionGlyphLine(kind: .prompt, text: prompt, fontSize: max(10, fontSize - 1))
             }
-        } else if let tool = liveToolName {
+        } else if let tool = displayedTool {
             HStack(spacing: 6) {
-                SessionToolChip(tool: tool, color: cardStatus.color, fontSize: fontSize)
-                if let detail = session.toolDescription, !detail.isEmpty {
+                SessionToolChip(tool: tool.name, color: cardStatus.color, fontSize: fontSize)
+                if let detail = tool.detail, !detail.isEmpty {
                     Text(detail)
                         .font(.system(size: max(10, fontSize - 1), design: .monospaced))
                         .foregroundStyle(Palette.ink(0.72))

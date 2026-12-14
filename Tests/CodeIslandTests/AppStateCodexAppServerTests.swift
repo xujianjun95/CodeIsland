@@ -431,7 +431,7 @@ final class AppStateCodexAppServerTests: XCTestCase {
         XCTAssertEqual(snapshot.status, .waitingQuestion)
     }
 
-    func testActiveWithoutFlagsMapsToRunningAndClearsTool() {
+    func testActiveWithoutFlagsMapsToRunningAndPreservesTool() {
         var snapshot = SessionSnapshot()
         snapshot.status = .waitingApproval
         snapshot.currentTool = "Bash"
@@ -443,8 +443,8 @@ final class AppStateCodexAppServerTests: XCTestCase {
         ])
 
         XCTAssertEqual(snapshot.status, .running)
-        XCTAssertNil(snapshot.currentTool)
-        XCTAssertNil(snapshot.toolDescription)
+        XCTAssertEqual(snapshot.currentTool, "Bash")
+        XCTAssertEqual(snapshot.toolDescription, "pending")
     }
 
     func testIdleMapsToIdleAndClearsTool() {
