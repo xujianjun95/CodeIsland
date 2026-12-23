@@ -18,6 +18,7 @@ import CodeIslandCore
 /// - Kaku: same shape as WezTerm (it's a fork)
 /// - Zellij: active pane id via `zellij action list-panes --json`
 /// - kitty: CLI window query by ID, over the instance's remote-control socket
+/// - Rex: focused block in the active window
 /// - tmux: active pane match
 /// - Others: falls back to app-level only
 struct TerminalVisibilityDetector {
@@ -99,6 +100,7 @@ struct TerminalVisibilityDetector {
         guard !session.isRemote else { return false }
         let probe = self.probe
         if probe.isSessionTabVisible(session) { return true }
+        if RexCLI.hosts(session) { return false }
         return probe.isTerminalFrontmost(session) && probe.isSessionLocatable(session)
     }
 
@@ -112,6 +114,8 @@ struct TerminalVisibilityDetector {
         }
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return false }
         let frontBundleId = frontApp.bundleIdentifier?.lowercased() ?? ""
+
+        if RexCLI.hosts(session) { return frontBundleId == TerminalActivator.rexBundleId }
 
         if isGhosttySessionVisibleInAnyWindow(session) {
             return true
@@ -177,6 +181,12 @@ struct TerminalVisibilityDetector {
         // for any app-level "do not disturb while focused" heuristic.
         if session.isIDETerminal {
             return true
+        }
+
+        // An inner multiplexer can be active inside a hidden Rex block.
+        if RexCLI.hosts(session) {
+            guard RexCLI.isFocused(session) else { return false }
+            if session.zellijPaneId == nil && session.tmuxPane == nil { return true }
         }
 
         // Zellij multiplexer takes priority: it nests inside another terminal, so its pane
