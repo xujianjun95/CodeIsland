@@ -357,6 +357,91 @@ final class MultiplexerEnvCaptureTests: XCTestCase {
         XCTAssertEqual(sessions["parent"]?.herdrBinaryPath, "/tmp/herdr")
     }
 
+    // MARK: - Rex
+
+    func testRexFieldsCapturedOnSessionStart() {
+        let block = "block:01a2a302-1b6c-715f-937b-b269aac2bd89"
+        let server = "unix:///Users/dev/Library/Application%20Support/rex/server.sock"
+        let event = makeEvent([
+            "hook_event_name": "SessionStart",
+            "session_id": "rex-1",
+            "_source": "codebuddy",
+            "_term_app": "rex",
+            "_rex_block": block,
+            "_rex_server": server,
+        ])
+
+        var sessions: [String: SessionSnapshot] = [:]
+        _ = reduceEvent(sessions: &sessions, event: event, maxHistory: 100)
+
+        let s = sessions["rex-1"]
+        XCTAssertEqual(s?.termApp, "rex")
+        XCTAssertNil(s?.termBundleId)
+        XCTAssertEqual(s?.rexBlockId, block)
+        XCTAssertEqual(s?.rexServer, server)
+        XCTAssertEqual(s?.terminalName, "Rex")
+        XCTAssertEqual(s?.isIDETerminal, false)
+    }
+
+    func testRexFieldsCapturedOnNonSessionStart() {
+        let block = "block:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let event = makeEvent([
+            "hook_event_name": "PostToolUse",
+            "session_id": "rex-2",
+            "_term_app": "rex",
+            "_rex_block": block,
+            "_rex_server": "unix:///tmp/rex.sock",
+        ])
+
+        var existing = SessionSnapshot()
+        existing.termApp = "rex"
+        var sessions: [String: SessionSnapshot] = ["rex-2": existing]
+        _ = reduceEvent(sessions: &sessions, event: event, maxHistory: 100)
+
+        XCTAssertEqual(sessions["rex-2"]?.rexBlockId, block)
+        XCTAssertEqual(sessions["rex-2"]?.rexServer, "unix:///tmp/rex.sock")
+    }
+
+    func testRexFieldsFromDirectPluginEnv() {
+        let block = "block:12345678-1234-1234-1234-123456789abc"
+        let event = makeEvent([
+            "hook_event_name": "SessionStart",
+            "session_id": "rex-env",
+            "_env": [
+                "TERM_PROGRAM": "rex",
+                "REX_BLOCK": block,
+                "REX_SERVER": "unix:///tmp/rex-env.sock",
+            ],
+        ])
+
+        var sessions: [String: SessionSnapshot] = [:]
+        _ = reduceEvent(sessions: &sessions, event: event, maxHistory: 100)
+
+        XCTAssertEqual(sessions["rex-env"]?.rexBlockId, block)
+        XCTAssertEqual(sessions["rex-env"]?.rexServer, "unix:///tmp/rex-env.sock")
+        XCTAssertEqual(sessions["rex-env"]?.terminalName, "Rex")
+    }
+
+    func testHookIntakeForwardsRexEnv() throws {
+        let rawEnv = [
+            "TERM_PROGRAM": "rex",
+            "REX_BLOCK": "block:01a2a302-1b6c-715f-937b-b269aac2bd89",
+            "REX_SERVER": "unix:///tmp/rex.sock",
+            "UNRELATED": "drop-me",
+        ]
+        let filtered = rawEnv.filter { HookIntake.environmentKeys.contains($0.key) }
+        XCTAssertNil(filtered["UNRELATED"])
+
+        let facts = HookIntake.Facts(sourceTag: "codebuddy", eventTag: "SessionStart", environment: filtered)
+        let stdinObj: [String: Any] = ["hook_event_name": "SessionStart", "session_id": "rex-intake"]
+        var intake = try XCTUnwrap(HookIntake(stdin: stdinObj, facts: facts))
+        intake.addTerminalContext()
+
+        XCTAssertEqual(intake.payload["_term_app"] as? String, "rex")
+        XCTAssertEqual(intake.payload["_rex_block"] as? String, "block:01a2a302-1b6c-715f-937b-b269aac2bd89")
+        XCTAssertEqual(intake.payload["_rex_server"] as? String, "unix:///tmp/rex.sock")
+    }
+
     // MARK: - Helpers
 
     private func makeEvent(_ payload: [String: Any]) -> HookEvent {

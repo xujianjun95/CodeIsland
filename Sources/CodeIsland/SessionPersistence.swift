@@ -34,6 +34,9 @@ struct PersistedSession: Codable {
     // Tern block / window, so `tern focus` still targets the right pane after a restart.
     var ternPaneId: String? = nil
     var ternWindowKey: String? = nil
+    // Rex block / server, so `rex focus` still targets the right block after a restart.
+    var rexBlockId: String? = nil
+    var rexServer: String? = nil
     let herdrPaneId: String?
     let herdrSocketPath: String?
     let herdrBinaryPath: String?
@@ -161,6 +164,8 @@ enum SessionPersistence {
                 weztermPaneId: s.weztermPaneId,
                 ternPaneId: s.ternPaneId,
                 ternWindowKey: s.ternWindowKey,
+                rexBlockId: s.rexBlockId,
+                rexServer: s.rexServer,
                 herdrPaneId: s.herdrPaneId,
                 herdrSocketPath: s.herdrSocketPath,
                 herdrBinaryPath: s.herdrBinaryPath,

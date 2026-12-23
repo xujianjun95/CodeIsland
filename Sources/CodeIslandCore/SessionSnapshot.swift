@@ -177,6 +177,8 @@ public struct SessionSnapshot: Equatable, Sendable {
     public var weztermPaneId: String?   // WezTerm / Kaku pane id (numeric string) from WEZTERM_PANE env var
     public var ternPaneId: String?      // Tern block id (numeric string) from TERN_PANE env var; the argument `tern focus` takes
     public var ternWindowKey: String?   // Tern window key from TERN_WINDOW_KEY env var (empty for the first window)
+    public var rexBlockId: String?      // Rex block id (block:<uuid>) from REX_BLOCK env var; argument `rex focus` takes
+    public var rexServer: String?       // Rex server socket URL from REX_SERVER env var (for -S when non-default)
     public var herdrPaneId: String?       // Herdr pane identifier (wN:pN)
     public var herdrSocketPath: String?   // Owning Herdr server socket
     public var herdrBinaryPath: String?   // Herdr executable captured from pane env
@@ -1020,6 +1022,7 @@ public struct SessionSnapshot: Equatable, Sendable {
             if lower.contains("alacritty") { return "Alacritty" }
             if lower.contains("wezterm") { return "WezTerm" }
             if lower == "so.stencil.tern" { return "Tern" }
+            if lower == "com.superlogical.rex" { return "Rex" }
             // IDE integrated terminals
             if lower.contains("vscode") || lower.contains("vscodium") { return "VS Code" }
             if lower == "com.trae.app" { return "Trae" }
@@ -1050,6 +1053,7 @@ public struct SessionSnapshot: Equatable, Sendable {
         // Orca strips TERM_PROGRAM for Claude Agent Teams sessions, so its own
         // ORCA_* vars are the only label that survives every launch path (#302).
         if orcaTerminalHandle != nil || orcaWorktreeId != nil { return "Orca" }
+        if rexBlockId != nil || termBundleId == "com.superlogical.rex" { return "Rex" }
         // Fallback to TERM_PROGRAM
         guard let app = termApp else { return nil }
         let lower = app.lowercased()
@@ -1060,6 +1064,7 @@ public struct SessionSnapshot: Equatable, Sendable {
         if lower.contains("alacritty") { return "Alacritty" }
         if lower.contains("kitty") { return "Kitty" }
         if lower == "tern" { return "Tern" }
+        if lower == "rex" { return "Rex" }
         if lower.contains("terminal") { return "Terminal" }
         return app
     }
@@ -1723,6 +1728,12 @@ private func applyHookEvent(
         if let ternWindowKey = event.rawJSON["_tern_window_key"] as? String, !ternWindowKey.isEmpty {
             sessions[sessionId]?.ternWindowKey = ternWindowKey
         }
+        if let rexBlock = event.rawJSON["_rex_block"] as? String, !rexBlock.isEmpty {
+            sessions[sessionId]?.rexBlockId = rexBlock
+        }
+        if let rexServer = event.rawJSON["_rex_server"] as? String, !rexServer.isEmpty {
+            sessions[sessionId]?.rexServer = rexServer
+        }
         applyHerdrRoute(into: &sessions, sessionId: sessionId, event: event)
         if let supersetWs = event.rawJSON["_superset_workspace_id"] as? String, !supersetWs.isEmpty {
             sessions[sessionId]?.supersetWorkspaceId = supersetWs
@@ -1923,6 +1934,14 @@ private func applyEnvMetadata(into sessions: inout [String: SessionSnapshot], se
     if sessions[sessionId]?.ternWindowKey == nil,
        let key = env["TERN_WINDOW_KEY"], !key.isEmpty {
         sessions[sessionId]?.ternWindowKey = key
+    }
+    if sessions[sessionId]?.rexBlockId == nil,
+       let block = env["REX_BLOCK"], !block.isEmpty {
+        sessions[sessionId]?.rexBlockId = block
+    }
+    if sessions[sessionId]?.rexServer == nil,
+       let server = env["REX_SERVER"], !server.isEmpty {
+        sessions[sessionId]?.rexServer = server
     }
     if sessions[sessionId]?.weztermPaneId == nil,
        let pane = env["WEZTERM_PANE"], !pane.isEmpty {
@@ -2252,6 +2271,12 @@ public func extractMetadata(into sessions: inout [String: SessionSnapshot], sess
     }
     if let ternWindowKey = event.rawJSON["_tern_window_key"] as? String, !ternWindowKey.isEmpty {
         sessions[sessionId]?.ternWindowKey = ternWindowKey
+    }
+    if let rexBlock = event.rawJSON["_rex_block"] as? String, !rexBlock.isEmpty {
+        sessions[sessionId]?.rexBlockId = rexBlock
+    }
+    if let rexServer = event.rawJSON["_rex_server"] as? String, !rexServer.isEmpty {
+        sessions[sessionId]?.rexServer = rexServer
     }
     applyHerdrRoute(into: &sessions, sessionId: sessionId, event: event)
     // Superset workspace / pane (injected by bridge from SUPERSET_* env vars). Presence routes

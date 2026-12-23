@@ -37,6 +37,7 @@ struct TerminalActivator {
         ("Kaku", "fun.tw93.kaku"),
         ("kitty", "net.kovidgoyal.kitty"),
         ("Tern", "so.stencil.tern"),
+        ("Rex", "com.superlogical.rex"),
         ("Alacritty", "org.alacritty"),
         ("Terax", "app.crynta.terax"),
         ("Warp", "dev.warp.Warp-Stable"),
@@ -55,6 +56,7 @@ struct TerminalActivator {
         "dev.warp.Warp-Stable",
         "com.apple.Terminal",
         "com.cmuxterm.app",
+        "com.superlogical.rex",
     ]
 
     /// Fallback: source-based app jump for CLIs with NO terminal mode.
@@ -248,7 +250,7 @@ struct TerminalActivator {
         // editing in VS Code — without this, the inherited TERM_PROGRAM=ghostty would jump
         // to the wrong terminal. Also covers cases where the terminal bundle ID is present
         // but the user wants to focus the desktop IDE instead (e.g. opencode → OpenCode).
-        if let nativeBundleId = sourceToNativeAppBundleId[session.source],
+        if let nativeBundleId = desktopFallback(for: session),
            NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == nativeBundleId }) {
             activateByBundleId(nativeBundleId)
             return
@@ -257,12 +259,18 @@ struct TerminalActivator {
         activateTerminal(session: session, sessionId: sessionId)
     }
 
+    static func desktopFallback(for session: SessionSnapshot) -> String? {
+        RexCLI.hosts(session) ? nil : sourceToNativeAppBundleId[session.source]
+    }
+
     private static func activateTerminal(
         session: SessionSnapshot, sessionId: String?, tmuxAlreadySelected: Bool = false
     ) {
         // Resolve terminal: bundle ID (most accurate) → TERM_PROGRAM → scan running apps
         let termApp: String
-        if let bundleId = session.termBundleId,
+        if RexCLI.hosts(session) {
+            termApp = "Rex"
+        } else if let bundleId = session.termBundleId,
            let resolved = knownTerminals.first(where: { $0.bundleId == bundleId })?.name {
             termApp = resolved
         } else {
@@ -417,6 +425,17 @@ struct TerminalActivator {
 
         if lower.contains("kitty") {
             activateKitty(session: session)
+            return
+        }
+
+        // --- Rex (multiplexer terminal, C/S process model) ---
+        // Rex spawns shells from a detached rex server daemon (PPID 1), so
+        // __CFBundleIdentifier never reaches the hook and walking CLI ancestors
+        // never reaches the Rex GUI app. Falling through to bringToFront("rex")
+        // matched any bundle id containing "rex" — e.g. com.apple.Passwords.MenuBarExtra
+        // ("MenuBa[rEx]tra") — and activated that background agent instead.
+        if lower == "rex" {
+            activateRex(blockId: session.rexBlockId, server: session.rexServer)
             return
         }
 
@@ -1173,6 +1192,40 @@ struct TerminalActivator {
         }
     }
 
+    // MARK: - Rex (CLI: rex focus <block>)
+
+    static let rexBundleId = "com.superlogical.rex"
+
+    /// Raise Rex and, when the hook carried REX_BLOCK, focus that block in Rex's GUI client.
+    /// The rex binary is looked up at fixed paths only (RexCLI.binary), never on PATH or
+    /// from a hook-reported directory. Focus runs off the main thread via ProcessRunner.
+    private static func activateRex(blockId: String?, server: String?) {
+        activateByBundleId(rexBundleId)
+
+        guard let block = RexCLI.blockId(blockId),
+              let bin = RexCLI.binary() else { return }
+        guard let options = RexCLI.options(server) else { return }
+        let rexPid = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == rexBundleId
+        })?.processIdentifier
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            // Pick the connected GUI client (info.kind == "app") so focus lands in
+            // Rex's window instead of an ephemeral CLI connection. Right after
+            // openApplication the GUI client may not be connected yet — retry once.
+            var clientId: String?
+            for attempt in 0..<2 {
+                clientId = RexCLI.connectedApp(bin, options: options, pid: rexPid)
+                if clientId != nil { break }
+                if attempt == 0 { Thread.sleep(forTimeInterval: 0.4) }
+            }
+
+            guard let clientId else { return }
+            let args = options + ["-C", clientId, "focus", block]
+            _ = ProcessRunner.run(path: bin, args: args, timeout: 5)
+        }
+    }
+
     /// Where kitty's CLI may be, absolute paths only: Homebrew links it into
     /// its bin folder, while kitty's own installer leaves it inside kitty.app
     /// (its docs suggest a link in ~/.local/bin, which a fixed list can't
@@ -1633,6 +1686,10 @@ struct TerminalActivator {
     private static func bringToFront(_ termApp: String) {
         let name: String
         let lower = termApp.lowercased()
+        if lower == "rex" {
+            activateByBundleId(rexBundleId)
+            return
+        }
         if lower.contains("cmux") { name = "cmux" }
         else if lower == "ghostty" { name = "Ghostty" }
         else if lower.contains("iterm") { name = "iTerm2" }
@@ -1939,5 +1996,118 @@ enum TernCLI {
         if let string = value as? String { return string }
         if let number = value as? NSNumber { return number.stringValue }
         return nil
+    }
+}
+
+enum RexCLI {
+    static func hosts(_ session: SessionSnapshot) -> Bool {
+        if let bundle = session.termBundleId, !bundle.isEmpty {
+            return bundle.lowercased() == TerminalActivator.rexBundleId
+        }
+        return session.termApp?.lowercased() == "rex" || blockId(session.rexBlockId) != nil
+    }
+
+    static func options(_ raw: String?) -> [String]? {
+        var args = ["--autostart=false", "--timeout", "1s"]
+        if let raw {
+            guard let address = server(raw) else { return nil }
+            args += ["-S", address]
+        }
+        return args
+    }
+
+    static func connectedApp(_ bin: String, options: [String], pid: pid_t?) -> String? {
+        guard let data = ProcessRunner.run(path: bin, args: options + ["client", "ls", "--json"], timeout: 2)
+        else { return nil }
+        return appClientId(fromClientsJSON: data, preferredPid: pid)
+    }
+
+    static func isFocused(_ session: SessionSnapshot) -> Bool {
+        guard let block = blockId(session.rexBlockId), let bin = binary(),
+              let args = options(session.rexServer),
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier == TerminalActivator.rexBundleId,
+              let client = connectedApp(bin, options: args, pid: front.processIdentifier),
+              let data = ProcessRunner.run(path: bin, args: args + ["-C", client, "window", "ls", "--json"], timeout: 2)
+        else { return false }
+        return isFocused(block, inWindows: data) && front.isActive
+    }
+
+    static func isFocused(_ block: String, inWindows data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let active = root["active_window_id"] as? String, !active.isEmpty,
+              let windows = root["windows"] as? [[String: Any]],
+              let window = windows.first(where: { $0["window_id"] as? String == active }),
+              let focused = window["focused_block_id"] as? String else { return false }
+        return focused == block || focused == "block:" + block
+    }
+
+    /// A block id as Rex hands it out in REX_BLOCK (block:<uuid>), or a bare hex id.
+    /// Hex digits and hyphens only, so it can never read as another flag.
+    static func blockId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.count <= 128 else { return nil }
+        let body = trimmed.hasPrefix("block:") ? String(trimmed.dropFirst("block:".count)) : trimmed
+        guard !body.isEmpty, !body.hasPrefix("-"),
+              body.contains(where: { $0.isHexDigit }),
+              body.allSatisfy({ $0.isASCII && ($0.isHexDigit || $0 == "-") }) else { return nil }
+        return trimmed.hasPrefix("block:") ? "block:\(body)" : body
+    }
+
+    /// REX_SERVER as a -S value: a local unix:// socket URL without whitespace.
+    static func server(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              trimmed.hasPrefix("unix://"), trimmed.count > "unix://".count,
+              trimmed.count <= 512,
+              trimmed.unicodeScalars.allSatisfy({
+                  !$0.properties.isWhitespace && !CharacterSet.controlCharacters.contains($0)
+              }) else { return nil }
+        return trimmed
+    }
+
+    /// A client id from 'rex client ls --json` (e.g. client:<uuid>), safe for -C.
+    static func clientId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed.count <= 128, !trimmed.hasPrefix("-"),
+              trimmed.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == ":" || $0 == "-") }),
+              trimmed.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
+        return trimmed
+    }
+
+    /// The GUI client to focus a block in from the client list JSON: a connected
+    /// client with info.kind == "app", preferring the one in preferredPid (Rex's
+    /// app process, which also holds an internal non-app peer connection).
+    static func appClientId(fromClientsJSON data: Data, preferredPid: pid_t? = nil) -> String? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let clients = root["clients"] as? [[String: Any]] else { return nil }
+        var fallback: String?
+        for client in clients {
+            guard let info = client["info"] as? [String: Any], info["kind"] as? String == "app" else { continue }
+            if let state = client["connection_state"] as? String, state != "connected" { continue }
+            guard let id = clientId(client["client_id"] as? String) else { continue }
+            if let preferredPid,
+               let principal = client["principal"] as? [String: Any],
+               let pid = (principal["pid"] as? NSNumber)?.int32Value,
+               pid == preferredPid {
+                return id
+            }
+            if fallback == nil { fallback = id }
+        }
+        return fallback
+    }
+
+    /// The rex binary: bundled inside Rex.app's helper bundle, then Rex's own
+    /// downloaded server directory, then Homebrew's and the system's places.
+    static func binary(isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) -> String? {
+        let home = NSHomeDirectory()
+        let bundledRel = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+        let serverRel = "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+        return [
+            bundledRel,
+            home + bundledRel,
+            home + serverRel,
+            "/opt/homebrew/bin/rex",
+            "/usr/local/bin/rex",
+        ].first(where: isExecutable)
     }
 }

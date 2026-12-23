@@ -1617,7 +1617,7 @@ final class AppState {
     ) -> Bool {
         guard UserDefaults.standard.bool(forKey: SettingsKey.smartSuppress) else { return false }
         guard let session = sessions[sessionId],
-              (session.termApp != nil || session.termBundleId != nil) else { return false }
+              (session.termApp != nil || session.termBundleId != nil || RexCLI.hosts(session)) else { return false }
         return isTerminalFrontmost(session)
     }
 
@@ -3674,6 +3674,8 @@ final class AppState {
             snapshot.weztermPaneId = p.weztermPaneId
             snapshot.ternPaneId = p.ternPaneId
             snapshot.ternWindowKey = p.ternWindowKey
+            snapshot.rexBlockId = p.rexBlockId
+            snapshot.rexServer = p.rexServer
             snapshot.herdrPaneId = p.herdrPaneId
             snapshot.herdrSocketPath = p.herdrSocketPath
             snapshot.herdrBinaryPath = p.herdrBinaryPath

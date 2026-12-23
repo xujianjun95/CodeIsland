@@ -112,3 +112,120 @@ final class TernSupportTests: XCTestCase {
         XCTAssertFalse(TernCLI.isBlockShown("101", inListing: Data("not json".utf8)))
     }
 }
+
+/// Rex (com.superlogical.rex) support. Rex sets TERM_PROGRAM=rex and REX_BLOCK,
+/// leaves __CFBundleIdentifier unset (shells come from the detached `rex server`)
+/// and used to fall into `bringToFront("rex")`, matching `MenuBarExtra` apps.
+final class RexSupportTests: XCTestCase {
+
+    func testRexIsRecognizedTerminal() {
+        XCTAssertTrue(TerminalActivator.knownTerminals.contains { $0.bundleId == "com.superlogical.rex" })
+        XCTAssertEqual(TerminalActivator.rexBundleId, "com.superlogical.rex")
+    }
+
+    func testRexSessionLabels() {
+        var s = SessionSnapshot()
+        s.source = "codebuddy"
+        s.termApp = "rex"
+        XCTAssertEqual(s.terminalName, "Rex")
+        XCTAssertFalse(s.isIDETerminal)
+        XCTAssertFalse(s.isNativeAppMode)
+
+        s.termApp = nil
+        s.termBundleId = "com.superlogical.rex"
+        XCTAssertEqual(s.terminalName, "Rex")
+        XCTAssertFalse(s.isIDETerminal)
+
+        s.termBundleId = nil
+        s.rexBlockId = "block:01a2a302-1b6c-715f-937b-b269aac2bd89"
+        XCTAssertEqual(s.terminalName, "Rex")
+    }
+
+    func testBlockIdValidation() {
+        XCTAssertEqual(RexCLI.blockId("block:01a2a302-1b6c-715f-937b-b269aac2bd89"), "block:01a2a302-1b6c-715f-937b-b269aac2bd89")
+        XCTAssertEqual(RexCLI.blockId("c2bd89"), "c2bd89")
+        XCTAssertEqual(RexCLI.blockId("  c2bd89\n"), "c2bd89")
+        for bad in [nil, "", "block:", "-1", "block:-1", "--help", "12 34", "block:12;rm", "block:$HOME", "１２", String(repeating: "a", count: 129)] as [String?] {
+            XCTAssertNil(RexCLI.blockId(bad), "block id \(String(describing: bad))")
+        }
+    }
+
+    func testServerValidation() {
+        XCTAssertEqual(RexCLI.server("unix:///Users/x/Library/Application%20Support/rex/server.sock"), "unix:///Users/x/Library/Application%20Support/rex/server.sock")
+        for bad in [nil, "", "unix://", "tcp://127.0.0.1:1", "-S unix:///tmp/x.sock", "unix:///tmp/a b.sock", "unix:///tmp/x.sock\nfoo"] as [String?] {
+            XCTAssertNil(RexCLI.server(bad), "server \(String(describing: bad))")
+        }
+    }
+
+    func testAppClientIdSelection() {
+        let json = Data("""
+        {"clients": [
+          {"client_id": "client:peer-1", "principal": {"pid": 19705}},
+          {"client_id": "client:cli-1", "info": {"kind": "cli"}, "principal": {"pid": 999}},
+          {"client_id": "client:app-other", "info": {"kind": "app"}, "principal": {"pid": 111}, "connection_state": "connected"},
+          {"client_id": "client:app-dead", "info": {"kind": "app"}, "principal": {"pid": 222}, "connection_state": "disconnected"},
+          {"client_id": "client:app-rex", "info": {"kind": "app"}, "principal": {"pid": 19705}, "connection_state": "connected"}
+        ]}
+        """.utf8)
+        XCTAssertEqual(RexCLI.appClientId(fromClientsJSON: json, preferredPid: 19705), "client:app-rex")
+        XCTAssertEqual(RexCLI.appClientId(fromClientsJSON: json, preferredPid: nil), "client:app-other")
+        XCTAssertEqual(RexCLI.appClientId(fromClientsJSON: json, preferredPid: 55555), "client:app-other")
+        XCTAssertNil(RexCLI.appClientId(fromClientsJSON: Data("not json".utf8)))
+    }
+
+    func testBinaryUsesFixedPathsInPriorityOrder() {
+        let bundled = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+        XCTAssertEqual(RexCLI.binary(isExecutable: { _ in true }), bundled)
+        XCTAssertEqual(RexCLI.binary(isExecutable: { $0 == "/opt/homebrew/bin/rex" }), "/opt/homebrew/bin/rex")
+        XCTAssertNil(RexCLI.binary(isExecutable: { _ in false }))
+    }
+
+    func testRexOverridesSourceDesktopOnlyForRexSessions() {
+        for source in ["codebuddy", "opencode"] {
+            var session = SessionSnapshot()
+            session.source = source
+            XCTAssertNotNil(TerminalActivator.desktopFallback(for: session))
+            session.termApp = "rex"
+            XCTAssertNil(TerminalActivator.desktopFallback(for: session))
+            session.termApp = nil
+            session.rexBlockId = "block:abcd"
+            XCTAssertNil(TerminalActivator.desktopFallback(for: session))
+            session.termBundleId = "com.apple.Terminal"
+            XCTAssertNotNil(TerminalActivator.desktopFallback(for: session))
+        }
+    }
+
+    func testRexOnlySuppressesAndAcceptsJumpForFocusedBlockOfActiveWindow() {
+        let windows = Data("""
+        {"active_window_id":"window:2","windows":[
+          {"window_id":"window:1","focused_block_id":"block:abcd"},
+          {"window_id":"window:2","focused_block_id":"block:1234"}
+        ]}
+        """.utf8)
+        installVisibilityProbe(.init(isTerminalFrontmost: { _ in true }, isSessionTabVisible: {
+            RexCLI.isFocused($0.rexBlockId ?? "", inWindows: windows)
+        }))
+        var session = SessionSnapshot()
+        session.termApp = "rex"
+        session.rexBlockId = "block:abcd"
+        XCTAssertFalse(TerminalVisibilityDetector.isSessionTabVisible(session))
+        XCTAssertFalse(TerminalVisibilityDetector.didJumpLand(session))
+        session.rexBlockId = "block:1234"
+        XCTAssertTrue(TerminalVisibilityDetector.isSessionTabVisible(session))
+        XCTAssertTrue(TerminalVisibilityDetector.didJumpLand(session))
+        XCTAssertFalse(RexCLI.isFocused("block:1234", inWindows: Data("{}".utf8)))
+    }
+
+    func testUnavailableRexLookupDoesNotConfirmJumpOrUseAnotherServer() {
+        installVisibilityProbe(.init(isTerminalFrontmost: { _ in true }, isSessionTabVisible: { _ in false }))
+        var session = SessionSnapshot()
+        session.rexBlockId = "block:abcd"
+        XCTAssertFalse(TerminalVisibilityDetector.didJumpLand(session))
+        XCTAssertNil(RexCLI.options("invalid"))
+        session.rexBlockId = nil
+        session.termApp = "rex"
+        XCTAssertFalse(TerminalVisibilityDetector.didJumpLand(session))
+        session.termApp = "Terminal"
+        XCTAssertTrue(TerminalVisibilityDetector.didJumpLand(session))
+    }
+}

@@ -181,6 +181,7 @@ public struct HookIntake {
         "ZELLIJ", "ZELLIJ_PANE_ID", "ZELLIJ_SESSION_NAME",
         "WEZTERM_PANE",
         "TERN_PANE", "TERN_WINDOW_KEY",
+        "REX_BLOCK", "REX_SERVER",
         "HERDR_ENV", "HERDR_PANE_ID", "HERDR_SOCKET_PATH", "HERDR_BIN_PATH",
         "SUPERSET_WORKSPACE_ID", "SUPERSET_PANE_ID", "SUPERSET_TERMINAL_ID",
         "ORCA_TERMINAL_HANDLE", "ORCA_WORKTREE_ID",
@@ -657,6 +658,16 @@ public struct HookIntake {
             if let windowKey = env["TERN_WINDOW_KEY"], !windowKey.isEmpty {
                 json["_tern_window_key"] = windowKey
             }
+        }
+
+        // Rex sets TERM_PROGRAM=rex and leaves __CFBundleIdentifier unset (its shells
+        // are spawned by a detached `rex server` daemon). REX_BLOCK is the block id
+        // `rex focus` takes, and REX_SERVER is the socket that block lives on.
+        if let rexBlock = env["REX_BLOCK"], !rexBlock.isEmpty {
+            json["_rex_block"] = rexBlock
+        }
+        if let rexServer = env["REX_SERVER"], !rexServer.isEmpty {
+            json["_rex_server"] = rexServer
         }
 
         // Herdr injects an exact pane plus owning server socket into every managed pane.
