@@ -5,8 +5,9 @@ import os.log
 private let log = Logger(subsystem: "com.codeisland", category: "Panel")
 
 enum IslandPlacement {
-    static func topInset(floating: Bool, safeTop: CGFloat) -> CGFloat {
-        floating ? max(0, safeTop) + 6 : 0
+    static func topInset(floating: Bool, menuBarHeight: CGFloat, barHeight: CGFloat) -> CGFloat {
+        guard floating else { return 0 }
+        return max(0, floor((menuBarHeight - barHeight) / 2))
     }
 }
 
@@ -287,7 +288,14 @@ class PanelWindowController: NSObject, NSWindowDelegate {
     }
 
     private func topInset(on screen: NSScreen) -> CGFloat {
-        IslandPlacement.topInset(floating: SettingsManager.shared.floatingIsland, safeTop: screen.safeAreaInsets.top)
+        let menuBarHeight = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        let rawHeight = UserDefaults.standard.double(forKey: SettingsKey.floatingIslandHeight)
+        let barHeight = CGFloat(FloatingIslandHeight.normalized(rawHeight > 0 ? rawHeight : SettingsDefaults.floatingIslandHeight))
+        return IslandPlacement.topInset(
+            floating: SettingsManager.shared.floatingIsland,
+            menuBarHeight: menuBarHeight,
+            barHeight: barHeight
+        )
     }
 
     private func panelSize(for screen: NSScreen) -> NSSize {
@@ -327,6 +335,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
     private var localDragMonitor: Any?
     private var lastDisplayChoice = ""
     private var lastFloatingIsland = SettingsDefaults.floatingIsland
+    private var lastFloatingIslandHeight = SettingsDefaults.floatingIslandHeight
     private var lastNotchHeightMode = SettingsDefaults.notchHeightMode
     private var lastCustomNotchHeight = SettingsDefaults.customNotchHeight
 
@@ -615,6 +624,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
 
     private func observeSettingsChanges() {
         lastFloatingIsland = SettingsManager.shared.floatingIsland
+        lastFloatingIslandHeight = UserDefaults.standard.double(forKey: SettingsKey.floatingIslandHeight)
         lastDisplayChoice = SettingsManager.shared.displayChoice
         lastNotchHeightMode = SettingsManager.shared.notchHeightMode.rawValue
         lastCustomNotchHeight = SettingsManager.shared.customNotchHeight
@@ -628,13 +638,16 @@ class PanelWindowController: NSObject, NSWindowDelegate {
                 let newChoice = SettingsManager.shared.displayChoice
                 let newHeightMode = SettingsManager.shared.notchHeightMode.rawValue
                 let newCustomHeight = SettingsManager.shared.customNotchHeight
+                let newFloatingHeight = UserDefaults.standard.double(forKey: SettingsKey.floatingIslandHeight)
                 let shapeChanged = self.lastFloatingIsland != SettingsManager.shared.floatingIsland
+                let floatingHeightChanged = abs(newFloatingHeight - self.lastFloatingIslandHeight) > 0.001
                 self.lastFloatingIsland = SettingsManager.shared.floatingIsland
+                self.lastFloatingIslandHeight = newFloatingHeight
                 if newChoice != self.lastDisplayChoice {
                     self.lastDisplayChoice = newChoice
                     self.refreshCurrentScreen(forceRebuild: true)
                     self.configureAutoScreenPolling()
-                } else if shapeChanged || newHeightMode != self.lastNotchHeightMode
+                } else if shapeChanged || floatingHeightChanged || newHeightMode != self.lastNotchHeightMode
                     || abs(newCustomHeight - self.lastCustomNotchHeight) > 0.001 {
                     self.lastNotchHeightMode = newHeightMode
                     self.lastCustomNotchHeight = newCustomHeight

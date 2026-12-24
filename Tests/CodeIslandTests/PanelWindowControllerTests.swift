@@ -4,12 +4,12 @@ import XCTest
 @testable import CodeIsland
 
 final class PanelWindowControllerTests: XCTestCase {
-    func testFloatingIslandLeavesAGapBelowTheCameraOnEachDisplay() {
+    func testFloatingIslandCentersInsideStatusBar() {
         XCTAssertFalse(SettingsDefaults.floatingIsland)
-        for safeTop: CGFloat in [0, 32, 37] {
-            XCTAssertEqual(IslandPlacement.topInset(floating: true, safeTop: safeTop), safeTop + 6)
-            XCTAssertEqual(IslandPlacement.topInset(floating: false, safeTop: safeTop), 0)
-        }
+        XCTAssertEqual(IslandPlacement.topInset(floating: true, menuBarHeight: 37, barHeight: 30), 3)
+        XCTAssertEqual(IslandPlacement.topInset(floating: true, menuBarHeight: 32, barHeight: 30), 1)
+        XCTAssertEqual(IslandPlacement.topInset(floating: true, menuBarHeight: 25, barHeight: 30), 0)
+        XCTAssertEqual(IslandPlacement.topInset(floating: false, menuBarHeight: 37, barHeight: 30), 0)
     }
 
     func testFloatingIslandRoundsItsTopCornersWithoutNotchWings() {
