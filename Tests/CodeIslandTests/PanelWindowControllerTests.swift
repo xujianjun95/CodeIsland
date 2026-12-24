@@ -4,6 +4,27 @@ import XCTest
 @testable import CodeIsland
 
 final class PanelWindowControllerTests: XCTestCase {
+    func testFloatingIslandLeavesAGapBelowTheCameraOnEachDisplay() {
+        XCTAssertFalse(SettingsDefaults.floatingIsland)
+        for safeTop: CGFloat in [0, 32, 37] {
+            XCTAssertEqual(IslandPlacement.topInset(floating: true, safeTop: safeTop), safeTop + 6)
+            XCTAssertEqual(IslandPlacement.topInset(floating: false, safeTop: safeTop), 0)
+        }
+    }
+
+    func testFloatingIslandRoundsItsTopCornersWithoutNotchWings() {
+        for height: CGFloat in [32, 260] {
+            let rect = CGRect(x: 0, y: 0, width: 280, height: height)
+            let shape = NotchPanelShape(topExtension: 14, bottomRadius: min(26, height / 2), floating: true)
+            let path = shape.path(in: rect)
+            XCTAssertEqual(path.boundingRect, rect)
+            XCTAssertFalse(path.contains(CGPoint(x: 1, y: 1)))
+            XCTAssertFalse(path.contains(CGPoint(x: rect.maxX - 1, y: height - 1)))
+            XCTAssertTrue(path.contains(CGPoint(x: rect.midX, y: 1)))
+            XCTAssertTrue(path.contains(CGPoint(x: 1, y: rect.midY)))
+        }
+    }
+
     @MainActor
     func testIslandStaysAtTopDuringShowDesktopAndMissionControl() {
         let behavior = KeyablePanel.islandBehavior

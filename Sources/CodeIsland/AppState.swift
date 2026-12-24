@@ -548,6 +548,7 @@ final class AppState {
     @ObservationIgnored
     var antigravityOpenToolCalls: [String: [Int: AntigravityOpenToolCall]] = [:]
     @ObservationIgnored
+    var pendingAntigravityCards: [String] = []
     var antigravityPromptSteps: [String: Int] = [:]
     @ObservationIgnored
     var antigravityStoreReads: [String: AntigravityStoreRead] = [:]
@@ -726,6 +727,7 @@ final class AppState {
         //    tool run and for as long as a permission card is left open.
         for (key, session) in sessions
             where !processMonitor.isWatching(key)
+            && !showsAntigravityPrompt(key)
             && session.status != .idle
             && !session.isRemote
             && !key.hasPrefix(Self.coworkSessionPrefix)
@@ -1077,6 +1079,8 @@ final class AppState {
         drainPermissions(forSession: sessionId, reason: "removeSession")
         drainQuestions(forSession: sessionId, reason: "removeSession")
 
+        pendingAntigravityCards.removeAll { $0 == sessionId }
+        antigravityPromptSteps.removeValue(forKey: sessionId)
         completionQueue.removeAll { $0 == sessionId }
         if surface.sessionId == sessionId {
             autoCollapseTask?.cancel()
@@ -1104,7 +1108,6 @@ final class AppState {
         exitingSessions.removeValue(forKey: sessionId)
         modelReadRetryAt.removeValue(forKey: sessionId)
         antigravityOpenToolCalls.removeValue(forKey: sessionId)
-        antigravityPromptSteps.removeValue(forKey: sessionId)
         antigravityStoreReads.removeValue(forKey: sessionId)
         subagentModelObservations.removeValue(forKey: sessionId)
         subagentModelReads.removeValue(forKey: sessionId)
@@ -3431,10 +3434,11 @@ final class AppState {
     private func collapseStaleCardSurface() {
         switch surface {
         case .approvalCard(let sid)
-            where pendingPermission(forSession: sid) == nil
-                || dismissedPermissionSessionIds.contains(sid):
+            where !(showsAntigravityPrompt(sid) && surface == antigravitySurface(sid)) && (pendingPermission(forSession: sid) == nil
+                || dismissedPermissionSessionIds.contains(sid)):
             surface = .collapsed
-        case .questionCard(let sid) where pendingQuestion(forSession: sid) == nil:
+        case .questionCard(let sid) where pendingQuestion(forSession: sid) == nil
+            && !(showsAntigravityPrompt(sid) && surface == antigravitySurface(sid)):
             surface = .collapsed
         default:
             break
@@ -3508,6 +3512,17 @@ final class AppState {
             }
         } else {
             hasPending = false
+        }
+        if let sid = surface.sessionId, showsAntigravityPrompt(sid), surface == antigravitySurface(sid) { return true }
+        if !hasPending, surface != .sessionList {
+            while let sid = pendingAntigravityCards.first {
+                pendingAntigravityCards.removeFirst()
+                guard showsAntigravityPrompt(sid), expandsAntigravityPrompt(sid),
+                      shouldAutoOpenPendingSurface(for: sid) else { continue }
+                activeSessionId = sid
+                surface = antigravitySurface(sid)
+                return true
+            }
         }
         // Nothing interactive on screen. A completion card that is up keeps
         // its own time (`showNextCompletionOrCollapse` moves on when it is
@@ -3723,6 +3738,10 @@ final class AppState {
                 continue
             }
             sessions[restoredSessionId] = snapshot
+            if snapshot.termBundleId == TerminalActivator.antigravityBundleId,
+               !NSRunningApplication.runningApplications(withBundleIdentifier: TerminalActivator.antigravityBundleId).isEmpty {
+                restoreAntigravityPrompt(sessionId: restoredSessionId, session: snapshot)
+            }
             refreshProviderTitle(for: restoredSessionId)
             // Branch is re-read, not persisted — it may have changed between runs.
             maybeRefreshGitBranch(

@@ -1400,6 +1400,8 @@ private struct AppearancePage: View {
     @AppStorage(SettingsKey.showGrokQuota) private var showGrokQuota = SettingsDefaults.showGrokQuota
     @AppStorage(SettingsKey.showCursorQuota) private var showCursorQuota = SettingsDefaults.showCursorQuota
     @AppStorage(SettingsKey.claudeQuotaChip) private var claudeQuotaChip = SettingsDefaults.claudeQuotaChip
+    @AppStorage(SettingsKey.floatingIsland) private var floatingIsland = SettingsDefaults.floatingIsland
+    @AppStorage(SettingsKey.floatingIslandHeight) private var floatingIslandHeight = SettingsDefaults.floatingIslandHeight
     @AppStorage(SettingsKey.collapsedWidthScale) private var collapsedWidthScale = SettingsDefaults.collapsedWidthScale
     @AppStorage(SettingsKey.notchHeightMode) private var notchHeightModeRaw = SettingsDefaults.notchHeightMode
     @AppStorage(SettingsKey.customNotchHeight) private var customNotchHeight = SettingsDefaults.customNotchHeight
@@ -1445,6 +1447,13 @@ private struct AppearancePage: View {
             }
 
             Section(l10n["panel"]) {
+                Picker(l10n["island_shape"], selection: $floatingIsland) {
+                    Text(l10n["island_shape_notch"]).tag(false)
+                    Text(l10n["island_shape_floating"]).tag(true)
+                }
+                .pickerStyle(.segmented)
+
+
                 VStack(alignment: .leading, spacing: 4) {
                     HStack {
                         Text(l10n["notch_animation_speed"])
@@ -1510,29 +1519,46 @@ private struct AppearancePage: View {
                         get: { Double(collapsedWidthScale) },
                         set: { collapsedWidthScale = Int($0) }
                     ), in: Double(NotchWidthScale.min)...Double(NotchWidthScale.max), step: Double(NotchWidthScale.step))
-                    Text(l10n["collapsed_width_scale_desc"])
+                    Text(l10n[floatingIsland ? "floating_width_desc" : "collapsed_width_scale_desc"])
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Picker(selection: notchHeightMode) {
-                        Text(l10n["notch_height_match_notch"]).tag(NotchHeightMode.matchNotch)
-                        Text(l10n["notch_height_match_menubar"]).tag(NotchHeightMode.matchMenuBar)
-                        Text(l10n["notch_height_custom"]).tag(NotchHeightMode.custom)
-                    } label: {
-                        Text(l10n["notch_height_mode"])
-                        Text(l10n["notch_height_mode_desc"])
-                    }
-
-                    if notchHeightMode.wrappedValue == .custom {
+                if floatingIsland {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text(l10n["custom_notch_height"])
+                            Text(l10n["floating_height"])
                             Spacer()
-                            Text("\(Int(customNotchHeight.rounded()))pt")
+                            Text("\(Int(FloatingIslandHeight.normalized(floatingIslandHeight))) pt")
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
-                        Slider(value: $customNotchHeight, in: 15...60, step: 1)
+                        Slider(value: Binding(
+                            get: { FloatingIslandHeight.normalized(floatingIslandHeight) },
+                            set: { floatingIslandHeight = FloatingIslandHeight.normalized($0) }
+                        ), in: FloatingIslandHeight.range, step: 1)
+                        .accessibilityLabel(l10n["floating_height"])
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker(selection: notchHeightMode) {
+                            Text(l10n["notch_height_match_notch"]).tag(NotchHeightMode.matchNotch)
+                            Text(l10n["notch_height_match_menubar"]).tag(NotchHeightMode.matchMenuBar)
+                            Text(l10n["notch_height_custom"]).tag(NotchHeightMode.custom)
+                        } label: {
+                            Text(l10n["notch_height_mode"])
+                            Text(l10n["notch_height_mode_desc"])
+                        }
+
+                        if notchHeightMode.wrappedValue == .custom {
+                            HStack {
+                                Text(l10n["custom_notch_height"])
+                                Spacer()
+                                Text("\(Int(customNotchHeight.rounded()))pt")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(value: $customNotchHeight, in: 15...60, step: 1)
+                        }
                     }
                 }
             }

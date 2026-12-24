@@ -4,6 +4,12 @@ import os.log
 
 private let log = Logger(subsystem: "com.codeisland", category: "Panel")
 
+enum IslandPlacement {
+    static func topInset(floating: Bool, safeTop: CGFloat) -> CGFloat {
+        floating ? max(0, safeTop) + 6 : 0
+    }
+}
+
 /// When the island may take keyboard focus from the app in front.
 enum PanelKeyPolicy {
     /// The island is a non-activating overlay, and almost every click on it
@@ -280,6 +286,10 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         )
     }
 
+    private func topInset(on screen: NSScreen) -> CGFloat {
+        IslandPlacement.topInset(floating: SettingsManager.shared.floatingIsland, safeTop: screen.safeAreaInsets.top)
+    }
+
     private func panelSize(for screen: NSScreen) -> NSSize {
         let desiredH = PanelHeightMetrics.desiredHeight(
             maxVisibleSessions: UserDefaults.standard.integer(forKey: SettingsKey.maxVisibleSessions)
@@ -291,7 +301,8 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         // a redraw, which looked like "invisible after ~2s, reappears on hover" (#304).
         // The content is top-anchored and the session list scrolls internally, so the
         // window never needs to be taller than the visible screen.
-        let maxH = min(desiredH, screen.visibleFrame.height)
+        let usableHeight = screen.frame.maxY - topInset(on: screen) - screen.visibleFrame.minY
+        let maxH = min(desiredH, screen.visibleFrame.height, usableHeight)
         let screenW = screen.frame.width
         let width = min(620, screenW - 40)
         return NSSize(width: width, height: maxH)
@@ -315,6 +326,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
     private var isDraggingPanel = false
     private var localDragMonitor: Any?
     private var lastDisplayChoice = ""
+    private var lastFloatingIsland = SettingsDefaults.floatingIsland
     private var lastNotchHeightMode = SettingsDefaults.notchHeightMode
     private var lastCustomNotchHeight = SettingsDefaults.customNotchHeight
 
@@ -487,7 +499,8 @@ class PanelWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makeHostingView(for screen: NSScreen) -> NotchHostingView<NotchPanelView> {
-        let hasNotch = ScreenDetector.screenHasNotch(screen)
+        let floating = SettingsManager.shared.floatingIsland
+        let hasNotch = !floating && ScreenDetector.screenHasNotch(screen)
         let notchHeight = ScreenDetector.topBarHeight(for: screen)
         let notchW = ScreenDetector.notchWidth(for: screen)
 
@@ -495,8 +508,9 @@ class PanelWindowController: NSObject, NSWindowDelegate {
             appState: appState,
             hasNotch: hasNotch,
             notchHeight: notchHeight,
-            notchW: notchW,
-            screenWidth: screen.frame.width
+            notchW: floating ? 96 : notchW,
+            screenWidth: screen.frame.width,
+            floating: floating
         )
         let contentView = NotchHostingView(rootView: rootView)
         contentView.sizingOptions = []
@@ -600,6 +614,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
     }
 
     private func observeSettingsChanges() {
+        lastFloatingIsland = SettingsManager.shared.floatingIsland
         lastDisplayChoice = SettingsManager.shared.displayChoice
         lastNotchHeightMode = SettingsManager.shared.notchHeightMode.rawValue
         lastCustomNotchHeight = SettingsManager.shared.customNotchHeight
@@ -613,11 +628,13 @@ class PanelWindowController: NSObject, NSWindowDelegate {
                 let newChoice = SettingsManager.shared.displayChoice
                 let newHeightMode = SettingsManager.shared.notchHeightMode.rawValue
                 let newCustomHeight = SettingsManager.shared.customNotchHeight
+                let shapeChanged = self.lastFloatingIsland != SettingsManager.shared.floatingIsland
+                self.lastFloatingIsland = SettingsManager.shared.floatingIsland
                 if newChoice != self.lastDisplayChoice {
                     self.lastDisplayChoice = newChoice
                     self.refreshCurrentScreen(forceRebuild: true)
                     self.configureAutoScreenPolling()
-                } else if newHeightMode != self.lastNotchHeightMode
+                } else if shapeChanged || newHeightMode != self.lastNotchHeightMode
                     || abs(newCustomHeight - self.lastCustomNotchHeight) > 0.001 {
                     self.lastNotchHeightMode = newHeightMode
                     self.lastCustomNotchHeight = newCustomHeight
@@ -688,7 +705,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         }
 
         let x = clampedX(desiredX, panelWidth: size.width, on: screen)
-        let y = screenFrame.maxY - size.height
+        let y = screenFrame.maxY - topInset(on: screen) - size.height
         return NSRect(x: x, y: y, width: size.width, height: size.height)
     }
 
@@ -726,7 +743,7 @@ class PanelWindowController: NSObject, NSWindowDelegate {
                     let screen = self.chosenScreen()
                     let size = panel.frame.size
                     let newX = self.clampedX(startPanelX + deltaX, panelWidth: size.width, on: screen)
-                    let fixedY = screen.frame.maxY - size.height
+                    let fixedY = screen.frame.maxY - self.topInset(on: screen) - size.height
                     panel.setFrameOrigin(NSPoint(x: newX, y: fixedY))
                 }
             case .leftMouseUp:
@@ -935,7 +952,8 @@ class PanelWindowController: NSObject, NSWindowDelegate {
         // top edge therefore means the system re-placed the panel — e.g. a display
         // reconfigure clamping it below the menu bar (#263) — so snap it back.
         guard !isDraggingPanel, !isAnimatingScreenHop, let panel = panel else { return }
-        let expectedY = chosenScreen().frame.maxY - panel.frame.height
+        let screen = chosenScreen()
+        let expectedY = screen.frame.maxY - topInset(on: screen) - panel.frame.height
         guard abs(panel.frame.origin.y - expectedY) > 0.5 else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.isDraggingPanel, !self.isAnimatingScreenHop else { return }

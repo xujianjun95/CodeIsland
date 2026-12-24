@@ -248,6 +248,17 @@ final class GoogleAntigravitySupportTests: XCTestCase {
 
     /// Antigravity denies the tool call when PreToolUse prints no decision, so
     /// the answer must be on stdout even when CodeIsland is not running.
+    func testQuestionContinuesWithoutASecondPermissionPrompt() throws {
+        let bridge = try bridgeBinary()
+        let args = ["--source", "google-antigravity", "--event", "PreToolUse"]
+        let server = try XCTUnwrap(OneShotUnixServer(reply: Data()))
+        let result = try runBridge(bridge, args: args, env: ["CODEISLAND_SOCKET_PATH": server.path], tool: "ask_question")
+        XCTAssertEqual(result.stdout, #"{"decision":"allow"}"#)
+        XCTAssertTrue(server.waitUntilServed(timeout: 5))
+        let skipped = try runBridge(bridge, args: args, env: ["CODEISLAND_SKIP":"1"], tool: "ask_question")
+        XCTAssertEqual(skipped.stdout, #"{"decision":"allow"}"#)
+    }
+
     func testBridgeAnswersAskEvenWhenTheIslandIsNotRunning() throws {
         let bridge = try bridgeBinary()
         let socketPath = NSTemporaryDirectory() + "no-island-\(UUID().uuidString).sock"
@@ -333,7 +344,7 @@ final class GoogleAntigravitySupportTests: XCTestCase {
     private func runBridge(
         _ bridge: URL,
         args: [String],
-        env: [String: String]
+        env: [String: String], tool: String = "run_command"
     ) throws -> (status: Int32, stdout: String) {
         let process = Process()
         process.executableURL = bridge
@@ -355,7 +366,7 @@ final class GoogleAntigravitySupportTests: XCTestCase {
         let payload: [String: Any] = [
             "conversationId": "agy-conv-bridge",
             "stepIdx": 1,
-            "toolCall": ["name": "run_command", "args": ["CommandLine": "npm test"]],
+            "toolCall": ["name": tool, "args": ["CommandLine": "npm test"]],
         ]
         stdin.fileHandleForWriting.write(try JSONSerialization.data(withJSONObject: payload))
         try stdin.fileHandleForWriting.close()

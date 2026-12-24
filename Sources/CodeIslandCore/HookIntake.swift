@@ -550,7 +550,8 @@ public struct HookIntake {
     /// ``immediateStdout(sourceTag:eventName:)``): Antigravity wired through
     /// Gemini-style hooks names the event on stdin, not in `--event`.
     public var immediateStdout: String? {
-        Self.immediateStdout(sourceTag: facts.sourceTag, eventName: eventName)
+        AntigravityHookContract.hookStdout(source: facts.sourceTag, eventName: eventName,
+                                           toolName: (payload["toolCall"] as? [String: Any])?["name"] as? String)
     }
 
     // MARK: - Terminal context

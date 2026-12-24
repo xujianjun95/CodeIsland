@@ -156,7 +156,7 @@ final class NotchCardRedesignTests: XCTestCase {
 
     func testEveryLanguageHasTheCardWords() {
         let keys = [
-            "always_hint_saved_mcp", "card_permission_tag", "card_queue_position", "card_allow_once", "card_deny",
+            "always_hint_saved_mcp", "card_permission_tag", "card_open_antigravity", "card_antigravity_review", "card_antigravity_access", "card_queue_position", "card_allow_once", "card_deny",
             "card_hide", "card_skip", "card_back", "card_confirm", "card_submit", "card_always_session",
             "card_always_saved", "card_always_saved_prefix", "always_hint_saved", "session_inline_always_prefix",
             "always_patterns_joiner", "card_jump_hint", "approval_title_command", "approval_title_change_file",
@@ -252,6 +252,48 @@ final class NotchCardRedesignTests: XCTestCase {
     }
 
     // MARK: - Fit at the largest size
+
+    func testAntigravityQuestionWithThreeOptionsFits() throws {
+        cardDefaults.set(16, forKey: SettingsKey.contentFontSize)
+        let state = AppState()
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.status = .waitingQuestion
+        session.currentTool = "ask_question"
+        state.sessions = ["ag": session]
+        state.antigravityPromptSteps["ag"] = 12
+        state.antigravityOpenToolCalls["ag"] = [12: .question(["questions": [[
+            "question": "请确认是否继续执行当前测试操作？", "is_multi_select": false,
+            "options": ["(Recommended) 确认通过", "暂缓处理", "取消操作"]
+        ]]])]
+        state.activeSessionId = "ag"
+        state.surface = .questionCard(sessionId: "ag")
+        for language in ["zh", "en", "de"] {
+            L10n.shared.language = language
+            try assertFits(state, "Antigravity question in \(language)", screenWidth: 520, primaryVisible: true)
+        }
+    }
+
+    func testAntigravityApprovalFitsWithLongDetails() throws {
+        cardDefaults.set(16, forKey: SettingsKey.contentFontSize)
+        let state = AppState()
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.sessionTitle = "右上角按钮 UI 设计重构"
+        session.status = .waitingApproval
+        session.currentTool = "update_focus"
+        session.toolDescription = String(repeating: "Long tool description ", count: 25)
+        state.sessions = ["ag": session]
+        state.antigravityPromptSteps["ag"] = 75
+        state.activeSessionId = "ag"
+        state.surface = .approvalCard(sessionId: "ag")
+        for language in ["zh", "en", "de"] {
+            L10n.shared.language = language
+            try assertFits(state, "Antigravity in \(language)", screenWidth: 520, primaryVisible: true)
+        }
+    }
 
     func testApprovalCardsFitTheWindowAtTheLargestTextSize() async throws {
         cardDefaults.set(16, forKey: SettingsKey.contentFontSize)
@@ -446,11 +488,16 @@ private struct PanelSnapshot {
         var right = width - 1
         while right > 0, isBackdrop(right, probe) { right -= 1 }
         let strip = Int(5 * scale)
+        // The red fixture shows through the glass. Sample the clear margin
+        // on each row so the vertical tint gradient is not counted as text.
+        let inset = Int(9 * scale)
+        guard right - left > inset * 2 else { return 1 }
         var count = 0
         for y in top...bottom {
             for x in Array((left + 1)...(left + strip)) + Array((right - strip)...(right - 1)) {
                 let p = rgb(x, y)
-                if max(p.r, p.g, p.b) > 40 { count += 1 }
+                let base = rgb(x < width / 2 ? left + inset : right - inset, y)
+                if max(abs(p.r - base.r), abs(p.g - base.g), abs(p.b - base.b)) > 40 { count += 1 }
             }
         }
         return count

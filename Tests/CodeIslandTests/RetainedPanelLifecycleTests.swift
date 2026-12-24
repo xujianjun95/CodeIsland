@@ -207,6 +207,61 @@ final class RetainedPanelLifecycleTests: XCTestCase {
         XCTAssertEqual(seen.frame.minY, 32, accuracy: 0.5, "the content is back in its slot when opening starts")
     }
 
+    func testFloatingGlassStaysInsideTheMovingPanelDuringRapidReversals() throws {
+        struct Scene: View {
+            let model: Model
+            var body: some View {
+                IslandPanelBackdrop(expanded: model.expanded, floating: true,
+                                    notchHeight: 32, theme: .standard)
+                    .frame(width: model.expanded ? 580 : 160, height: model.expanded ? 280 : 32)
+                    .frame(width: 620, height: 510, alignment: .top)
+                    .background(Color.red)
+            }
+        }
+        let model = Model()
+        let host = install(Scene(model: model))
+        pump(host, for: 0.08)
+        // Compare the dark shell with the exposed background at the same
+        // height, including frames interrupted before the animation settles.
+        func checkEdges() throws {
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let scale = CGFloat(image.pixelsWide) / 620
+            func red(_ x: Int, _ y: Int) throws -> CGFloat {
+                let color = try XCTUnwrap(image.colorAt(x: Int(CGFloat(x) * scale), y: Int(CGFloat(y) * scale)))
+                return try XCTUnwrap(color.usingColorSpace(.sRGB)).redComponent
+            }
+            XCTAssertLessThan(try red(310, 16), 0.15)
+            for y in [16, 60, 120, 200] {
+                for direction in [-1, 1] {
+                    var outside = false
+                    var fringe = 0
+                    for offset in stride(from: 0, through: 308, by: 2) {
+                        let value = try red(310 + direction * offset, y)
+                        // A tint attached to the edge is also a ghost, even
+                        // when there is no clear gap between the two layers.
+                        if value > 0.50 && value < 0.96 { fringe += 1 }
+                        if outside && value < 0.92 {
+                            return XCTFail("面板边界外出现第二层轮廓")
+                        }
+                        if value > 0.97 { outside = true }
+                    }
+                    XCTAssertLessThanOrEqual(fringe, 2, "玻璃底超出黑色面板的边界")
+                    XCTAssertTrue(outside)
+                }
+            }
+        }
+        for expanded in [true, false, true, false] {
+            withAnimation(expanded ? NotchAnimation.open : NotchAnimation.close) {
+                model.expanded = expanded
+            }
+            pump(host, for: 0.06)
+            try checkEdges()
+        }
+        pump(host, for: NotchAnimationMetrics.closeResponse * 2)
+        try checkEdges()
+    }
+
     func testQuickReopenKeepsTheContentInPlace() {
         final class Seen { var frame = CGRect.null }
         struct Scene: View {

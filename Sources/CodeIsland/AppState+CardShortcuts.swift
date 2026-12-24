@@ -27,6 +27,7 @@ extension AppState {
     func performCardShortcut(_ action: ShortcutAction, islandOnScreen: Bool = true) -> CardShortcutOutcome {
         switch action {
         case .approve, .approveAlways, .deny:
+            if let sid = surface.approvalSessionId, showsAntigravityPrompt(sid) { return .ignored }
             let visible = visiblePermissionSessionIds
             if let sid = surface.approvalSessionId, visible.contains(sid) {
                 guard islandOnScreen else { return .opened(.approvalCard(sessionId: sid)) }
@@ -49,6 +50,7 @@ extension AppState {
             return .opened(.approvalCard(sessionId: sid))
 
         case .skipQuestion:
+            if let sid = surface.questionSessionId, showsAntigravityPrompt(sid) { return .ignored }
             if let sid = surface.questionSessionId, pendingQuestion(forSession: sid) != nil {
                 guard islandOnScreen else { return .opened(.questionCard(sessionId: sid)) }
                 skipQuestion(expectedSessionId: sid)

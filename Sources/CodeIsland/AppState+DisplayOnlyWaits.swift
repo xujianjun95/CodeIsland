@@ -57,6 +57,13 @@ extension AppState {
     ) {
         let current = displayOnlyWaitKind(forSession: sessionId)
         guard before != nil || current != nil else { return }
+        if before != nil, current != before, let session = sessions[sessionId], Self.isAntigravityCard(session) {
+            pendingAntigravityCards.removeAll { $0 == sessionId }
+            if (surface.approvalSessionId == sessionId || surface.questionSessionId == sessionId),
+               !islandHoldsRequest(forSession: sessionId) {
+                showNextPending()
+            }
+        }
         // A wait that ended or now asks something else frees its push slot.
         PushNotifier.shared.requestsChanged()
         guard let current else {

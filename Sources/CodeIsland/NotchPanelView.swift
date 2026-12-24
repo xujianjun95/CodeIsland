@@ -119,6 +119,7 @@ struct NotchPanelView: View {
     let notchHeight: CGFloat
     let notchW: CGFloat
     let screenWidth: CGFloat
+    var floating = false
 
     @AppStorage(SettingsKey.contentFontSize) private var contentFontSize = SettingsDefaults.contentFontSize
     @AppStorage(SettingsKey.showAgentDetails) private var showAgentDetails = SettingsDefaults.showAgentDetails
@@ -187,8 +188,14 @@ struct NotchPanelView: View {
         )
     }
 
+    @AppStorage(SettingsKey.floatingIslandHeight) private var floatingIslandHeight = SettingsDefaults.floatingIslandHeight
+
+    private var barHeight: CGFloat {
+        floating ? CGFloat(FloatingIslandHeight.normalized(floatingIslandHeight)) : notchHeight
+    }
+
     /// Mascot size — fits within the menu bar height
-    private var mascotSize: CGFloat { min(27, notchHeight - 6) }
+    private var mascotSize: CGFloat { min(27, barHeight - 6) }
 
     /// Minimum wing width needed to display compact bar content
     private var compactWingWidth: CGFloat { mascotSize + 14 }
@@ -241,7 +248,7 @@ struct NotchPanelView: View {
         let extra: CGFloat = appState.status == .idle ? 0 : 20
         // Reserve space for tool status — proportional to screen width
         let toolExtra: CGFloat = showToolStatus ? (hasNotch ? screenWidth * 0.03 : screenWidth * 0.04) : 0
-        return extra + toolExtra
+        return extra + (floating && appState.status == .idle ? 0 : toolExtra)
     }
 
     private var centeredCollapsedQuotaChip: CollapsedQuotaChipModel? {
@@ -338,10 +345,8 @@ struct NotchPanelView: View {
     /// Only its revealed height animates; its internal clocks pause collapsed.
     private var retainedSessionList: some View {
         CollapsiblePanelContent(expanded: appState.surface == .sessionList, width: expandedPanelWidth) {
-            Line()
-                .stroke(Palette.ink(0.15), style: StrokeStyle(lineWidth: 0.5, dash: [4, 3]))
-                .frame(height: 0.5)
-                .padding(.horizontal, 12)
+            Spacer()
+                .frame(height: 4)
 
             VStack(spacing: 0) {
                 // The pending removal follows the cards that are still removable.
@@ -359,7 +364,7 @@ struct NotchPanelView: View {
                     appState: appState,
                     onlySessionId: nil,
                     reservedHeight: pending == nil ? 0 : removalBannerHeight,
-                    heightAbove: notchHeight + 0.5
+                    heightAbove: barHeight + 4
                 )
                 .equatable()
             }
@@ -388,7 +393,8 @@ struct NotchPanelView: View {
                         }
                         CompactRightWing(appState: appState, expanded: shouldShowExpanded, hasNotch: hasNotch)
                     }
-                    .frame(height: notchHeight)
+                    .padding(.horizontal, floating ? 5 : 0)
+                    .frame(height: barHeight)
                     .overlay(alignment: .center) {
                         if let chip = centeredCollapsedQuotaChip {
                             CollapsedQuotaChip(model: chip)
@@ -427,14 +433,14 @@ struct NotchPanelView: View {
                         mascotSize: mascotSize,
                         compactWingWidth: compactWingWidth,
                         notchW: effectiveNotchW,
-                        notchHeight: notchHeight,
+                        notchHeight: barHeight,
                         hasNotch: hasNotch,
                         hovered: idleHovered
                     )
                 } else {
                     // Idle: just the notch shell
                     Spacer()
-                        .frame(height: notchHeight)
+                        .frame(height: barHeight)
                 }
 
                 // Retain rows across list/collapsed transitions; request cards
@@ -445,10 +451,8 @@ struct NotchPanelView: View {
 
                 // Request and completion cards are mounted when addressed.
                 if shouldShowExpanded && appState.surface != .sessionList {
-                    Line()
-                        .stroke(Palette.ink(0.15), style: StrokeStyle(lineWidth: 0.5, dash: [4, 3]))
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 12)
+                    Spacer()
+                        .frame(height: 4)
 
                     switch appState.surface {
                     case .approvalCard(let sid):
@@ -471,6 +475,10 @@ struct NotchPanelView: View {
                                 onDismiss: { appState.dismissPermissionPrompt(expectedSessionId: sid) }
                             )
                             .transition(.blurFade.combined(with: .scale(scale: 0.96, anchor: .top)))
+                        } else if appState.showsAntigravityPrompt(sid), let session = appState.sessions[sid] {
+                            AntigravityApprovalBar(session: session, sessionId: sid, appState: appState)
+                                .id(appState.antigravityPromptSteps[sid].map { "\(sid):\($0)" })
+                                .transition(.blurFade.combined(with: .scale(scale: 0.96, anchor: .top)))
                         }
                     case .questionCard(let sid):
                         let session = appState.sessions[sid]
@@ -500,6 +508,10 @@ struct NotchPanelView: View {
                             // included. (#333)
                             .id(q.id)
                             .transition(.blurFade.combined(with: .scale(scale: 0.96, anchor: .top)))
+                        } else if appState.showsAntigravityPrompt(sid), let session {
+                            AntigravityApprovalBar(session: session, sessionId: sid, appState: appState)
+                                .id(appState.antigravityPromptSteps[sid].map { "\(sid):\($0)" })
+                                .transition(.blurFade.combined(with: .scale(scale: 0.96, anchor: .top)))
                         } else if let preview = appState.previewQuestionPayload {
                             QuestionBar(
                                 question: preview.question,
@@ -535,14 +547,12 @@ struct NotchPanelView: View {
             // Colours are read from the theme as views draw; a theme change
             // rebuilds the tree so every one of them reads the new palette.
             .id(islandTheme)
-            .background(
-                NotchPanelShape(
-                    topExtension: shouldShowExpanded ? 14 : 3,
-                    bottomRadius: shouldShowExpanded ? 24 : 12,
-                    minHeight: notchHeight
-                )
-                .fill(IslandTheme(storedValue: islandTheme).palette.panel)
-            )
+            .background {
+                IslandPanelBackdrop(expanded: shouldShowExpanded, floating: floating, notchHeight: barHeight,
+                                    theme: IslandTheme(storedValue: islandTheme))
+            }
+            .animation(floating && !reduceMotion ? NotchAnimation.close : nil,
+                       value: floating ? collapsedBarWidth : 0)
             .animation(reduceMotion ? nil : NotchAnimation.textFade, value: showToolStatus)
             .scaleEffect(shouldShowPrehover ? NotchHoverInteraction.prehoverScale : 1, anchor: .top)
             .contentShape(Rectangle())
@@ -666,7 +676,7 @@ struct NotchPanelView: View {
         .environment(\.sessionGroupingTabsRoom, SessionGroupingTabsLayout.room(
             panelWidth: panelWidth, notchWidth: notchW, hasNotch: hasNotch
         ))
-        .animation(NotchAnimation.open, value: appState.surface)
+        .animation(reduceMotion ? nil : NotchAnimation.open, value: appState.surface)
     }
 }
 
@@ -745,11 +755,11 @@ private struct CompactLeftWing: View {
     @State private var lingerTimer: Timer?
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: expanded ? 8 : 6) {
             if expanded {
-                Text("Codeisland·JJ")
-                    .font(.system(size: 11, weight: .medium, design: .serif))
-                    .foregroundStyle(Palette.ink(0.85))
+                Text("Pulsar")
+                    .font(.system(size: 12, weight: .medium, design: .serif))
+                    .foregroundStyle(Palette.ink(0.88))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.leading, 4)
@@ -806,7 +816,7 @@ private struct CompactLeftWing: View {
                 }
             }
         }
-        .padding(.leading, 6)
+        .padding(.leading, expanded ? 10 : 6)
         .clipped()
         .onChange(of: liveTool) { _, newTool in
             lingerTimer?.invalidate()
@@ -867,6 +877,33 @@ struct SessionGroupingTab {
         SessionGroupingTab(tag: "status", pixelLabel: "STATUS", shortPixelLabel: "STA", nameKey: "group_status"),
         SessionGroupingTab(tag: "cli", pixelLabel: "AGENT", shortPixelLabel: "AGT", nameKey: "group_cli"),
     ]
+
+    func displayLabel(language: String, short: Bool) -> String {
+        switch language {
+        case "zh":
+            switch tag {
+            case "all": return "全部"
+            case "status": return "状态"
+            case "cli": return "Agent"
+            default: return short ? shortPixelLabel : pixelLabel
+            }
+        case "zh-Hant":
+            switch tag {
+            case "all": return "全部"
+            case "status": return "狀態"
+            case "cli": return "Agent"
+            default: return short ? shortPixelLabel : pixelLabel
+            }
+        default:
+            if short { return shortPixelLabel }
+            switch tag {
+            case "all": return "All"
+            case "status": return "Status"
+            case "cli": return "Agent"
+            default: return pixelLabel
+            }
+        }
+    }
 }
 
 /// Size of the grouping tabs, and when the header is too narrow for them.
@@ -1028,7 +1065,8 @@ private struct CompactRightWing: View {
                         Text("\(total)")
                             .foregroundStyle(Palette.ink(0.9))
                     }
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
                 } else {
                     // Simple mode: original session count only
                     HStack(spacing: 1) {
@@ -1043,11 +1081,12 @@ private struct CompactRightWing: View {
                         Text("\(total)")
                             .foregroundStyle(Palette.ink(0.9))
                     }
-                    .font(.system(size: 13, weight: .bold, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .monospacedDigit()
                 }
             }
         }
-        .padding(.trailing, 6)
+        .padding(.trailing, expanded ? 10 : 6)
         // Its natural width, reported so the collapsed bar can make room for
         // it clear of the notch (CompactRightWingLayout).
         .fixedSize(horizontal: true, vertical: false)
@@ -1126,13 +1165,13 @@ enum SessionLiveOutputDisplay {
 struct CompactContextLabel: View {
     let text: String
 
-    static let fontSize: CGFloat = 11
+    static let fontSize: CGFloat = 11.5
     static let maxWidth: CGFloat = 120
 
     var body: some View {
         Text(text)
-            .font(.system(size: Self.fontSize, weight: .medium, design: .monospaced))
-            .foregroundStyle(Palette.ink(0.8))
+            .font(.system(size: Self.fontSize, weight: .medium))
+            .foregroundStyle(Palette.ink(0.86))
             .lineLimit(1)
             .truncationMode(.tail)
             .huggingWidth(upTo: Self.maxWidth)
@@ -1277,14 +1316,18 @@ struct NotchIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(tint.opacity(isEnabled ? (hovering ? 1.0 : 0.85) : 0.3))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(tint.opacity(isEnabled ? (hovering ? 1.0 : 0.86) : 0.3))
                 .frame(width: Self.circleSize, height: Self.circleSize)
                 .background(
                     Circle()
-                        .fill(tint.opacity(isEnabled && hovering ? 0.2 : 0.08))
+                        .fill(tint.opacity(isEnabled && hovering ? 0.16 : 0.07))
                 )
-                .scaleEffect(isEnabled && hovering && !reduceMotion ? 1.1 : 1.0)
+                .overlay(
+                    Circle()
+                        .strokeBorder(tint.opacity(isEnabled && hovering ? 0.24 : 0.10), lineWidth: 0.5)
+                )
+                .scaleEffect(isEnabled && hovering && !reduceMotion ? 1.04 : 1.0)
                 .frame(width: Self.hitSize, height: Self.hitSize)
                 .contentShape(Rectangle())
         }
@@ -1382,21 +1425,23 @@ struct QuitConfirmButton: View {
             ZStack(alignment: .trailing) {
                 if armed {
                     Text(l10n["quit_confirm"])
-                        .font(.system(size: Self.pillFontSize, weight: .bold, design: .monospaced))
+                        .font(.system(size: Self.pillFontSize, weight: .semibold))
                         .foregroundStyle(Self.pillText)
                         .lineLimit(1)
                         .fixedSize()
                         .padding(.horizontal, Self.pillPadding)
                         .frame(height: NotchIconButton.circleSize)
                         .background(Capsule().fill(Self.tint.opacity(hovering ? 0.26 : 0.18)))
+                        .overlay(Capsule().strokeBorder(Self.tint.opacity(hovering ? 0.38 : 0.24), lineWidth: 0.5))
                         .transition(.opacity)
                 } else {
                     Image(systemName: "power")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Self.tint.opacity(hovering ? 1.0 : 0.85))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Self.tint.opacity(hovering ? 1.0 : 0.86))
                         .frame(width: NotchIconButton.circleSize, height: NotchIconButton.circleSize)
-                        .background(Circle().fill(Self.tint.opacity(hovering ? 0.2 : 0.08)))
-                        .scaleEffect(hovering && !reduceMotion ? 1.1 : 1.0)
+                        .background(Circle().fill(Self.tint.opacity(hovering ? 0.18 : 0.08)))
+                        .overlay(Circle().strokeBorder(Self.tint.opacity(hovering ? 0.28 : 0.14), lineWidth: 0.5))
+                        .scaleEffect(hovering && !reduceMotion ? 1.04 : 1.0)
                         .transition(.opacity)
                 }
             }
@@ -1418,8 +1463,8 @@ struct QuitConfirmButton: View {
     }
 }
 
-/// The grouping tabs in the 5×7 pixel font, spelled out (ALL · STATUS ·
-/// AGENT) where the header has room for them.
+/// The grouping tabs in a sleek capsule segmented control, keeping short
+/// labels when the header has a wide notch beside it.
 private struct SessionGroupingTabs: View {
     @Binding var mode: String
     @Environment(\.sessionGroupingTabsRoom) private var room
@@ -1427,43 +1472,55 @@ private struct SessionGroupingTabs: View {
     @ObservedObject private var l10n = L10n.shared
     @State private var hoveredTag: String?
 
-    static var selectedColor: Color { Palette.current.working }
-    /// ≈7:1 on black — the thin pixel strokes need more than the AA minimum.
-    static var inactiveColor: Color { Palette.ink(0.62) }
+    private static let pillHeight: CGFloat = 22
+    private static let innerPillHeight: CGFloat = 18
 
     var body: some View {
         let layout = SessionGroupingTabsLayout.self
         let short = layout.usesShortLabels(room: room)
-        HStack(spacing: layout.spacing) {
+        HStack(spacing: 2) {
             ForEach(SessionGroupingTab.all, id: \.tag) { tab in
                 let selected = mode == tab.tag
+                let label = tab.displayLabel(language: l10n.effectiveLanguage, short: short)
                 Button {
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) { mode = tab.tag }
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) { mode = tab.tag }
                 } label: {
-                    PixelText(
-                        text: short ? tab.shortPixelLabel : tab.pixelLabel,
-                        color: selected ? Self.selectedColor
-                            : (hoveredTag == tab.tag ? Palette.ink(0.9) : Self.inactiveColor),
-                        pixelSize: layout.pixelSize
-                    )
-                    .padding(.horizontal, layout.horizontalPadding)
-                    .frame(height: layout.stripHeight)
-                    .background(Rectangle().fill(selected ? Palette.ink(0.1) : .clear))
-                    // Taller than the strip it draws: a 24pt target.
-                    .frame(height: layout.hitHeight)
-                    .contentShape(Rectangle())
+                    Text(label)
+                        .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? Palette.ink(0.95) : (hoveredTag == tab.tag ? Palette.ink(0.86) : Palette.ink(0.56)))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7)
+                        .frame(height: Self.innerPillHeight)
+                        .background(
+                            Capsule()
+                                .fill(selected ? Palette.ink(0.16) : (hoveredTag == tab.tag ? Palette.ink(0.06) : .clear))
+                        )
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(selected ? Palette.ink(0.18) : .clear, lineWidth: 0.5)
+                        )
+                        .frame(height: layout.hitHeight)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .onHover { hoveredTag = $0 ? tab.tag : (hoveredTag == tab.tag ? nil : hoveredTag) }
-                // The pixel glyphs are drawn, not text: without a label
-                // VoiceOver reads nothing.
                 .help(l10n[tab.nameKey])
                 .accessibilityLabel(l10n[tab.nameKey])
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .background(Rectangle().fill(Palette.ink(0.05)).frame(height: layout.stripHeight))
-        .overlay(Rectangle().stroke(Palette.ink(0.1), lineWidth: 1).frame(height: layout.stripHeight))
+        .padding(.horizontal, 2)
+        .background(
+            Capsule()
+                .fill(Palette.ink(0.06))
+                .frame(height: Self.pillHeight)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Palette.ink(0.10), lineWidth: 0.5)
+                .frame(height: Self.pillHeight)
+        )
     }
 }
 
@@ -2001,8 +2058,8 @@ private struct NotchCardButton: View {
         switch role {
         case .primary: return Palette.ink(isEnabled ? 1 : 0.6)
         case .destructive: return NotchCardPalette.deny
-        case .secondary: return Palette.ink(0.85)
-        case .quiet: return Palette.ink(hovering ? 0.85 : 0.6)
+        case .secondary: return Palette.ink(0.88)
+        case .quiet: return Palette.ink(hovering ? 0.88 : 0.62)
         }
     }
 
@@ -2011,17 +2068,17 @@ private struct NotchCardButton: View {
         case .primary:
             guard isEnabled else { return NotchCardPalette.allowFill.opacity(0.35) }
             return hovering ? NotchCardPalette.allowFillHover : NotchCardPalette.allowFill
-        case .destructive: return NotchCardPalette.deny.opacity(hovering ? 0.14 : 0)
-        case .secondary: return Palette.ink(hovering ? 0.10 : 0.03)
-        case .quiet: return Palette.ink(hovering ? 0.07 : 0)
+        case .destructive: return NotchCardPalette.deny.opacity(hovering ? 0.18 : 0.08)
+        case .secondary: return Palette.ink(hovering ? 0.14 : 0.07)
+        case .quiet: return Palette.ink(hovering ? 0.08 : 0)
         }
     }
 
     private var stroke: Color {
         switch role {
         case .primary: return .clear
-        case .destructive: return NotchCardPalette.deny.opacity(hovering ? 0.9 : 0.7)
-        case .secondary: return Palette.ink(hovering ? 0.4 : 0.28)
+        case .destructive: return NotchCardPalette.deny.opacity(hovering ? 0.55 : 0.30)
+        case .secondary: return Palette.ink(hovering ? 0.26 : 0.15)
         case .quiet: return .clear
         }
     }
@@ -2058,9 +2115,9 @@ private struct NotchCardButton: View {
             .padding(.vertical, 6)
             .frame(minHeight: 26)
             .frame(maxWidth: expands ? .infinity : nil)
-            .background(RoundedRectangle(cornerRadius: 6).fill(fill))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(stroke, lineWidth: 1))
-            .contentShape(RoundedRectangle(cornerRadius: 6))
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(fill))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(stroke, lineWidth: 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(!isEnabled)
@@ -2241,6 +2298,153 @@ private struct NotchCardContextRow: View {
     }
 }
 
+private struct AntigravityApprovalBar: View {
+    let session: SessionSnapshot
+    let sessionId: String
+    let appState: AppState
+    @AppStorage(SettingsKey.contentFontSize) private var contentFontSize = SettingsDefaults.contentFontSize
+    @AppStorage(SettingsKey.autoCollapseAfterSessionJump) private var collapse = SettingsDefaults.autoCollapseAfterSessionJump
+    @State private var shake: CGFloat = 0
+    @State private var jump: Task<Void, Never>?
+
+    @State private var prompt: AntigravityApproval.Prompt?
+    @State private var responding = false
+    @State private var needsReview = false
+    @State private var inspection: AntigravityApproval.Inspection?
+
+    @State private var picked: Int?
+    private var isQuestion: Bool { session.status == .waitingQuestion }
+    private var call: AntigravityOpenToolCall? {
+        guard let step = appState.antigravityPromptSteps[sessionId] else { return nil }
+        return appState.antigravityOpenToolCalls[sessionId]?[step]
+    }
+
+    private var target: AntigravityApproval? {
+        guard let step = appState.antigravityPromptSteps[sessionId] else { return nil }
+        if isQuestion && call?.singleChoice != true { return nil }
+        return AntigravityApproval(sessionId: sessionId, step: step, session: session)
+    }
+
+    var body: some View {
+        let type = NotchCardTypography(contentFontSize: contentFontSize)
+        VStack(alignment: .leading, spacing: 8) {
+            NotchCardContextRow(source: session.source, cwd: session.cwd, session: session,
+                                canJump: true, queuePosition: 1, queueTotal: 1, type: type, onJump: openAgent)
+            HStack(alignment: .center, spacing: 7) {
+                NotchCardTag(text: L10n.shared[isQuestion ? "question_waiting_inline" : "card_permission_tag"], color: isQuestion ? .cyan : NotchCardPalette.permission, fontSize: type.badge)
+                Text(isQuestion ? (call?.questions.first?.question ?? "Antigravity") : (prompt?.title ?? session.currentTool ?? "Antigravity"))
+                    .font(.system(size: type.title, weight: .semibold))
+                    .foregroundStyle(Palette.ink(0.92))
+                    .lineLimit(isQuestion ? 4 : 2)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture(perform: openAgent)
+            if isQuestion, let item = call?.questions.first, !item.options.isEmpty {
+                PanelFittedScrollArea(minimumHeight: type.body * 3) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(item.options.indices, id: \.self) { index in
+                            Button {
+                                picked = index
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: picked == index ? "largecircle.fill.circle" : "circle")
+                                        .foregroundStyle(picked == index ? Color.cyan : Palette.ink(0.5))
+                                    Text(item.options[index]).font(.system(size: type.body))
+                                        .foregroundStyle(Palette.ink(0.95)).multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 9).padding(.vertical, 6)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(picked == index ? Color.cyan.opacity(0.16) : Palette.ink(0.06)))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(responding || prompt == nil || needsReview)
+                        }
+                    }
+                }
+            } else if !isQuestion, let detail = session.toolDescription, !detail.isEmpty, detail != session.currentTool {
+                Text(detail).font(.system(size: type.body, design: .monospaced))
+                    .foregroundStyle(Palette.ink(0.85)).lineLimit(3).truncationMode(.middle)
+                    .help(detail).onTapGesture(perform: openAgent)
+            }
+            if inspection == .needsAccess {
+                Text(L10n.shared["card_antigravity_access"])
+                    .font(.system(size: type.secondary)).foregroundStyle(Palette.ink(0.8))
+            } else if needsReview {
+                Text(L10n.shared["card_antigravity_review"])
+                    .font(.system(size: type.secondary)).foregroundStyle(Palette.ink(0.8))
+            }
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                NotchCardButton(label: L10n.shared["card_hide"], role: .quiet, fontSize: type.button) {
+                    appState.dismissAntigravityCard(sessionId)
+                }
+                if target != nil && inspection == nil {
+                    ProgressView().controlSize(.small)
+                } else if isQuestion, let prompt, prompt.target == target {
+                    NotchCardButton(label: L10n.shared["card_open_antigravity"], role: .quiet,
+                                    fontSize: type.button, action: openAgent)
+                    NotchCardButton(label: L10n.shared["card_submit"], role: .primary,
+                                    fontSize: type.button, isEnabled: picked != nil && !responding) {
+                        if let picked { decide(.option(picked), prompt) }
+                    }
+                } else if !isQuestion, let prompt, prompt.target == target {
+                    NotchCardButton(label: L10n.shared["card_deny"], role: .destructive,
+                                    fontSize: type.button, isEnabled: !responding) { decide(.deny, prompt) }
+                    NotchCardButton(label: L10n.shared["card_allow_once"], role: .primary,
+                                    fontSize: type.button, isEnabled: !responding) { decide(.allowOnce, prompt) }
+                } else {
+                    NotchCardButton(label: L10n.shared["card_open_antigravity"], role: .primary,
+                                    fontSize: type.button, action: openAgent)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .offset(x: shake)
+        .task(id: target) {
+            let expected = target
+            await AntigravityApproval.observe(inspect: { expected?.inspect() ?? .unavailable }) { result in
+                guard !Task.isCancelled, self.target == expected else { return }
+                inspection = result
+                if case .ready(let detected) = result {
+                    if isQuestion {
+                        guard let item = call?.questions.first, item.question == detected.title,
+                              item.options == detected.options else { needsReview = true; return }
+                    }
+                    prompt = detected
+                }
+            }
+        }
+        .onDisappear { jump?.cancel() }
+    }
+
+    private func decide(_ choice: AntigravityApproval.Choice, _ request: AntigravityApproval.Prompt) {
+        guard !responding, request.target == target, appState.showsAntigravityPrompt(sessionId),
+              appState.surface == appState.antigravitySurface(sessionId) else { return }
+        responding = true
+        Task { @MainActor in
+            let submitted = await Task.detached { request.target.respond(choice, to: request) }.value
+            guard target == request.target else { return }
+            // Only Antigravity can confirm the end of the wait. A successful
+            // AXPress alone must never make the island report an approval.
+            prompt = nil
+            needsReview = !submitted
+            responding = false
+        }
+    }
+
+    private func openAgent() {
+        guard appState.showsAntigravityPrompt(sessionId) else { return }
+        jump?.cancel()
+        jump = startNotchCardJump(kind: isQuestion ? .question : .approval, session: session, sessionId: sessionId,
+                                  appState: appState, autoCollapseAfterJump: collapse, shakeOffset: $shake)
+    }
+}
+
 private struct ApprovalBar: View {
     let tool: String
     let toolInput: [String: Any]?
@@ -2290,7 +2494,7 @@ private struct ApprovalBar: View {
             }
 
             // What is being asked
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
+            HStack(alignment: .center, spacing: 7) {
                 NotchCardTag(text: L10n.shared["card_permission_tag"], color: NotchCardPalette.permission, fontSize: type.badge)
                 let title = ApprovalCopy.title(tool: tool, toolInput: toolInput)
                 Text(title)
@@ -2666,7 +2870,7 @@ private struct QuestionBar: View {
     /// "?" + optional header chip + the whole question (up to
     /// QuestionTextMetrics.lineLimit lines; the tooltip has the rest).
     private func questionHeader(_ text: String, header: String?, progress: String?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .center, spacing: 6) {
             Text("?")
                 .font(.system(size: type.title, weight: .bold))
                 .foregroundStyle(cyan)
@@ -3295,7 +3499,7 @@ private struct SessionListView: View, Equatable {
             : (0, 0)
         // While the remove-idle banner asks, the cards it would take are marked.
         let markedForRemoval = snapshot?.markedForRemoval ?? liveMarkedForRemoval
-        let content = VStack(spacing: density == .compact ? CompactSessionRowMetrics.spacing : 6) {
+        let content = VStack(spacing: density == .compact ? CompactSessionRowMetrics.spacing : 7) {
             ForEach(groups, id: \.header) { group in
                 if !group.header.isEmpty {
                     HStack(spacing: 6) {
@@ -3305,11 +3509,11 @@ private struct SessionListView: View, Equatable {
                                 .frame(width: 14, height: 14)
                         }
                         Text(group.header)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .foregroundStyle(Palette.ink(0.5))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Palette.ink(0.54))
                         Spacer()
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.top, 6)
                     .padding(.bottom, 2)
                 }
@@ -3477,7 +3681,8 @@ private struct QuotaSentenceBlock: View {
             .minimumScaleFactor(0.7)
             .font(.system(size: 10, weight: .medium, design: .monospaced))
             .foregroundStyle(Palette.ink(0.65))
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, alignment: .center)
             .padding(.horizontal, 14)
             .padding(.vertical, 5)
             .help(help)
@@ -3525,6 +3730,7 @@ private struct CursorQuotaFooter: View {
                 Text(l10n[appState.cursorQuotaReadFailed ? "cursor_quota_read_failed" : "cursor_quota_unavailable"])
                     .font(.system(size: 10))
                     .foregroundStyle(Palette.ink(0.55))
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 5)
             }
@@ -3581,6 +3787,7 @@ private struct GrokQuotaFooter: View {
                 Text(l10n[appState.grokQuotaReadFailed ? "grok_quota_read_failed" : "grok_quota_unavailable"])
                     .font(.system(size: 10))
                     .foregroundStyle(Palette.ink(0.55))
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 5)
             }
@@ -3636,7 +3843,7 @@ private struct CodexQuotaFooter: View {
                 if compact {
                     QuotaSentenceBlock(lines: lines, help: hint)
                 } else {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 18) {
                         ForEach(snapshot.windows.indices, id: \.self) { index in
                             let window = snapshot.windows[index]
                             let title = QuotaSentenceStyle.codexWindow(window.minutes, l10n: l10n)
@@ -3651,7 +3858,6 @@ private struct CodexQuotaFooter: View {
                                     Text(date <= context.date ? reset : String(format: l10n["quota_reset_short"], reset))
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel(lines[index])
                         }
@@ -3660,6 +3866,7 @@ private struct CodexQuotaFooter: View {
                     .foregroundStyle(Palette.ink(0.65))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 18)
                     .padding(.vertical, 6)
                     .help(lines.joined(separator: "\n") + "\n" + hint)
@@ -3668,6 +3875,7 @@ private struct CodexQuotaFooter: View {
                 Text(l10n[appState.codexQuotaReadFailed ? "codex_quota_read_failed" : "codex_quota_unavailable"])
                     .font(.system(size: 10))
                     .foregroundStyle(Palette.ink(0.55))
+                    .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 5)
             }
@@ -4489,9 +4697,9 @@ private struct CodexLimitsFooterLine: View {
                     QuotaFooterWindows(limits: limits, now: now, countdowns: true)
                     QuotaFooterWindows(limits: limits, now: now, countdowns: false)
                 }
-                Spacer(minLength: 0)
             }
             .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .frame(maxWidth: .infinity, alignment: .center)
             .padding(.horizontal, 14)
             .padding(.top, followsLine ? 2 : 7)
             .padding(.bottom, 9)
@@ -4573,10 +4781,10 @@ private struct QuotaFooterMessage: View {
             Text(text)
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Spacer(minLength: 0)
         }
         .font(.system(size: 10, weight: .medium, design: .monospaced))
         .foregroundStyle(Palette.ink(0.55))
+        .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, 14)
         .padding(.top, 5)
         .padding(.bottom, 8)
@@ -5074,6 +5282,34 @@ func approvalInlineSummary(tool: String, toolDescription: String?, toolInput: [S
     return nil
 }
 
+/// Measure the natural row independently of the animated frame. The list,
+/// footer and glass then follow the same top-anchored change in height.
+private struct SessionHeightTransition: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.panelContentVisibility) private var visibility
+    @State private var height: CGFloat?
+    let isCompletion: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isCompletion || reduceMotion {
+            content
+        } else {
+            content
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { next in
+                    guard next > 0, next != height else { return }
+                    let visible = visibility?.isVisible ?? true
+                    let motion: Animation? = height != nil && visible
+                        ? .smooth(duration: NotchAnimationMetrics.closeResponse * 0.6) : nil
+                    withAnimation(motion) { height = next }
+                }
+                .frame(height: height, alignment: .top)
+                .clipped()
+        }
+    }
+}
+
 private struct SessionCard: View, Equatable {
     var appState: AppState
     let sessionId: String
@@ -5288,6 +5524,8 @@ private struct SessionCard: View, Equatable {
                 // Inline approval controls (when user keeps panel in session list)
                 if session.status == .waitingApproval, let idx = approvalQueueIndex {
                     approvalBlock(queueIndex: idx)
+                } else if appState.showsAntigravityPrompt(sessionId) {
+                    antigravityReviewButton
                 }
 
                 if let detail = waitElsewhereDetail {
@@ -5336,9 +5574,10 @@ private struct SessionCard: View, Equatable {
         }
         .padding(.leading, 14)
         .padding(.trailing, 14)
-        .padding(.vertical, 10)
-        .background(cardBackground(cornerRadius: 10))
-        .padding(.horizontal, 6)
+        .padding(.vertical, 11)
+        .modifier(SessionHeightTransition(isCompletion: isCompletion))
+        .background(cardBackground(cornerRadius: 14))
+        .padding(.horizontal, 10)
     }
 
     /// Character + subagent icons.
@@ -5647,6 +5886,18 @@ private struct SessionCard: View, Equatable {
         }
     }
 
+    private var antigravityReviewButton: some View {
+        let isQuestion = session.status == .waitingQuestion
+        let accent: Color = isQuestion ? .cyan : Palette.current.needsYou
+        let title = L10n.shared[isQuestion ? "question_waiting_inline" : "card_permission_tag"]
+        return AmberActionPill(title: title, accent: accent, fontSize: buttonFontSize) {
+            guard appState.showsAntigravityPrompt(sessionId) else { return }
+            appState.activeSessionId = sessionId
+            appState.pendingAntigravityCards.removeAll { $0 == sessionId }
+            withAnimation(NotchAnimation.open) { appState.surface = appState.antigravitySurface(sessionId) }
+        }
+    }
+
     // MARK: Compact row
 
     /// Opens up under the row only for a session that needs you, and only
@@ -5654,6 +5905,7 @@ private struct SessionCard: View, Equatable {
     private var compactExpands: Bool {
         guard cardStatus == .needsYou else { return false }
         return (session.status == .waitingApproval && approvalQueueIndex != nil)
+            || appState.showsAntigravityPrompt(sessionId)
             || showsExternalQuestion
             || showsQuestionWaitingRow
             || session.currentTool != nil
@@ -5694,6 +5946,7 @@ private struct SessionCard: View, Equatable {
             }
         }
         .padding(.horizontal, 10)
+        .modifier(SessionHeightTransition(isCompletion: isCompletion))
         .background(cardBackground(
             cornerRadius: 8,
             tint: expands ? SessionCardStatus.needsYou.color.opacity(0.08) : nil
@@ -5740,6 +5993,14 @@ private struct SessionCard: View, Equatable {
     private var compactRequest: some View {
         if session.status == .waitingApproval, let idx = approvalQueueIndex {
             approvalBlock(queueIndex: idx)
+        } else if appState.showsAntigravityPrompt(sessionId) {
+            HStack(spacing: 6) {
+                if let tool = session.status == .waitingQuestion ? session.toolDescription : session.currentTool {
+                    SessionToolChip(tool: tool, color: SessionCardStatus.needsYou.color, fontSize: fontSize)
+                }
+                Spacer(minLength: 0)
+                antigravityReviewButton
+            }
         } else if showsExternalCursorQuestion {
             cursorQuestionBlock
         } else if showsNextStepQuestion {
@@ -5775,9 +6036,24 @@ private struct SessionCard: View, Equatable {
     // MARK: Shared
 
     private func cardBackground(cornerRadius: CGFloat, tint: Color? = nil) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let statusTint: Color? = {
+            switch cardStatus {
+            case .needsYou:
+                return Palette.current.needsYou.opacity(hovering ? 0.11 : 0.06)
+            case .working, .thinking:
+                return Palette.current.working.opacity(hovering ? 0.06 : 0.03)
+            case .error:
+                return Palette.current.error.opacity(hovering ? 0.08 : 0.05)
+            case .done, .idle, .stopped:
+                return nil
+            }
+        }()
         return ZStack {
-            shape.fill(hovering ? Palette.ink(0.10) : Palette.ink(0.05))
+            shape.fill(hovering ? Palette.ink(0.09) : Palette.ink(0.045))
+            if let statusTint {
+                shape.fill(statusTint)
+            }
             if let tint {
                 shape.fill(tint)
             }
@@ -5786,6 +6062,20 @@ private struct SessionCard: View, Equatable {
             if markedForRemoval {
                 shape.strokeBorder(IdleSessionRemovalBanner.tint.opacity(0.8),
                                    style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            } else if cardStatus == .needsYou {
+                shape.strokeBorder(
+                    Palette.current.needsYou.opacity(hovering ? 0.58 : 0.40),
+                    lineWidth: 0.75
+                )
+            } else {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [Palette.ink(hovering ? 0.18 : 0.11), Palette.ink(0.03)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.5
+                )
             }
         }
         .accessibilityHidden(true)
@@ -6087,31 +6377,32 @@ private struct SessionInlineButton: View {
         let text = Text(title)
             .font(.system(size: fontSize, weight: .semibold))
             .lineLimit(1)
-        let shape = RoundedRectangle(cornerRadius: 6)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         let lit = hovering && enabled
         switch style {
         case .primary:
             text
-                .foregroundStyle(Palette.ink(enabled ? 1 : 0.6))
+                .foregroundStyle(enabled ? Palette.current.panel : Palette.ink(0.5))
                 .fixedSize()
                 .padding(.horizontal, 12)
                 .frame(minHeight: Self.minHeight)
-                .background(shape.fill((lit ? Self.primaryHover : Self.primaryFill).opacity(enabled ? 1 : 0.4)))
+                .background(shape.fill(Palette.ink(enabled ? (lit ? 0.90 : 0.98) : 0.30)))
         case .destructive:
             text
                 .foregroundStyle(Self.destructive.opacity(enabled ? 1 : 0.5))
                 .fixedSize()
                 .padding(.horizontal, 10)
                 .frame(minHeight: Self.minHeight)
-                .background(shape.fill(Self.destructive.opacity(lit ? 0.14 : 0)))
-                .overlay(shape.strokeBorder(Self.destructive.opacity(enabled ? (lit ? 0.9 : 0.7) : 0.3), lineWidth: 1))
+                .background(shape.fill(Self.destructive.opacity(lit ? 0.18 : 0.08)))
+                .overlay(shape.strokeBorder(Self.destructive.opacity(enabled ? (lit ? 0.55 : 0.30) : 0.15), lineWidth: 0.5))
         case .quiet:
             text
-                .foregroundStyle(Palette.ink(enabled ? 0.85 : 0.5))
+                .foregroundStyle(Palette.ink(enabled ? 0.88 : 0.5))
                 .fixedSize()
                 .padding(.horizontal, 10)
                 .frame(minHeight: Self.minHeight)
-                .background(shape.fill(Palette.ink(lit ? 0.14 : 0.08)))
+                .background(shape.fill(Palette.ink(lit ? 0.14 : 0.07)))
+                .overlay(shape.strokeBorder(Palette.ink(lit ? 0.22 : 0.12), lineWidth: 0.5))
         case .link:
             Text(title)
                 .font(.system(size: fontSize - 0.5, weight: .medium))
@@ -6122,6 +6413,39 @@ private struct SessionInlineButton: View {
                 .frame(minHeight: Self.minHeight)
                 .contentShape(Rectangle())
         }
+    }
+}
+
+private struct AmberActionPill: View {
+    let title: String
+    let accent: Color
+    let fontSize: CGFloat
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 5, height: 5)
+                Text(title)
+                    .font(.system(size: max(10.5, fontSize - 0.5), weight: .semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .fixedSize()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(accent.opacity(0.75))
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: SessionInlineButton.minHeight)
+            .background(Capsule().fill(accent.opacity(hovering ? 0.20 : 0.12)))
+            .overlay(Capsule().strokeBorder(accent.opacity(hovering ? 0.48 : 0.28), lineWidth: 0.5))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
     }
 }
 
@@ -6246,11 +6570,65 @@ private struct ClaudeLogoShape: Shape {
 
 // MARK: - Notch Panel Shape (inverse radius at top, regular radius at bottom)
 
-private struct NotchPanelShape: Shape {
+struct IslandPanelBackdrop: View {
+    let expanded: Bool
+    let floating: Bool
+    let notchHeight: CGFloat
+    let theme: IslandTheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let radius: CGFloat = expanded ? 26 : (floating ? notchHeight / 2 : 14)
+        let shoulder: CGFloat = expanded ? 14 : 4
+        let outline = NotchPanelShape(topExtension: shoulder, bottomRadius: radius, minHeight: notchHeight, floating: floating)
+        let base = theme.palette.panel
+        let materialAllowed = !reduceTransparency && contrast != .increased && theme != .highContrast
+        let translucent = expanded && materialAllowed
+        let surface = ZStack {
+            // Keep the material mounted. Inserting it at the destination size
+            // lets its independent transition paint beyond the moving shell.
+            if floating && materialAllowed {
+                if #available(macOS 26.0, *) {
+                    Color.clear.glassEffect(.clear, in: outline)
+                } else {
+                    outline.fill(.regularMaterial).environment(\.colorScheme, .dark)
+                }
+            }
+            outline.fill(LinearGradient(stops: [
+                .init(color: base, location: 0),
+                .init(color: base, location: 0.16),
+                .init(color: base.opacity(translucent ? (floating ? 0.82 : 0.94) : 1), location: 0.45),
+                .init(color: base.opacity(translucent ? (floating ? 0.64 : 0.88) : 1), location: 1)
+            ], startPoint: .top, endPoint: .bottom))
+
+            outline.stroke(
+                LinearGradient(
+                    colors: [Palette.ink(contrast == .increased ? 0.30 : 0.14), Palette.ink(0.05)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                ),
+                lineWidth: 0.5
+            )
+            .opacity(expanded ? 1 : 0)
+        }
+        .allowsHitTesting(false)
+
+        if floating {
+            surface.clipShape(outline)
+        } else {
+            // A physical notch extends its shoulders outside the frame.
+            surface
+        }
+    }
+}
+
+struct NotchPanelShape: Shape {
     var topExtension: CGFloat
     var bottomRadius: CGFloat
     /// Fixed minimum height — NOT animated, prevents spring overshoot from exposing the notch
     var minHeight: CGFloat = 0
+    var floating = false
 
     var animatableData: AnimatablePair<CGFloat, CGFloat> {
         get { AnimatablePair(topExtension, bottomRadius) }
@@ -6261,6 +6639,9 @@ private struct NotchPanelShape: Shape {
     }
 
     func path(in rect: CGRect) -> Path {
+        if floating {
+            return RoundedRectangle(cornerRadius: bottomRadius, style: .continuous).path(in: rect)
+        }
         let ext = topExtension
         let maxY = max(rect.maxY, rect.minY + minHeight)
         let br = min(bottomRadius, rect.width / 4, (maxY - rect.minY) / 2)

@@ -227,25 +227,12 @@ if let idx = args.firstIndex(of: "--event"), idx + 1 < args.count {
     eventTag = args[idx + 1]
 }
 
-// Google Antigravity refuses the tool call when its PreToolUse hook prints no
-// decision, so answer before any of the early exits below can leave stdout
-// empty (island not running, CODEISLAND_SKIP, a deadline). The island only
-// observes Antigravity tool calls; the decision stays with Antigravity (#339).
-var wroteImmediateStdout = false
-func writeImmediateStdout(_ stdout: String?) {
-    guard !wroteImmediateStdout, let stdout else { return }
-    wroteImmediateStdout = true
-    FileHandle.standardOutput.write(Data(stdout.utf8))
-}
-writeImmediateStdout(HookIntake.immediateStdout(sourceTag: sourceTag, eventName: eventTag))
-
-// Quick exit: CODEISLAND_SKIP, or a hook Grok imported from another agent's config
-guard HookIntake.admits(sourceTag: sourceTag, environment: env) else { exit(0) }
-
-// Quick exit: no socket of this user's at the path. Either the island isn't
-// running, or someone else took the path, and a socket of theirs would get
-// the event and could answer it (SocketPath.Holder).
-guard SocketPath.holder(of: socketPath) == .thisUser else { exit(0) }
+// Only Antigravity needs a decision even without a listener. Its tool
+// name is in stdin, so read that before choosing the response.
+let needsDecision = AntigravityHookContract.isAntigravityPreToolUse(source: sourceTag, eventName: eventTag)
+let canForward = HookIntake.admits(sourceTag: sourceTag, environment: env)
+    && SocketPath.holder(of: socketPath) == .thisUser
+guard needsDecision || canForward else { exit(0) }
 
 // Safety: arm a short alarm before reading stdin — if the calling process
 // forgot to close its pipe, we bail out instead of blocking forever.
@@ -255,6 +242,11 @@ alarm(0)  // stdin done, cancel preliminary alarm
 let stdinObject = HookIntake.stdinObject(input, sourceTag: sourceTag)
 // The whole payload only under CODEISLAND_DEBUG=1. What HookIntake leaves out
 // of the event (Hermes's copy of the conversation) stays out of it even then.
+let earlyDecision = AntigravityHookContract.hookStdout(
+    source: sourceTag, eventName: eventTag,
+    toolName: (stdinObject?["toolCall"] as? [String: Any])?["name"] as? String)
+if let earlyDecision { FileHandle.standardOutput.write(Data(earlyDecision.utf8)) }
+guard canForward else { exit(0) }
 if bridgeLog.logsPayloads {
     if HookIntake.dropsPartsOfStdin(sourceTag: sourceTag),
        let stdinObject,
@@ -311,7 +303,9 @@ if intake.sessionIdIsFallback {
 }
 
 // agy wired through Gemini-style hooks names the event on stdin, not in --event.
-writeImmediateStdout(intake.immediateStdout)
+if earlyDecision == nil, let decision = intake.immediateStdout {
+    FileHandle.standardOutput.write(Data(decision.utf8))
+}
 
 let isBlocking = intake.waitsForAnswer
 bridgeLog.note(BridgeLog.hookLine(

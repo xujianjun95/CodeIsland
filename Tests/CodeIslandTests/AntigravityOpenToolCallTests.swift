@@ -449,6 +449,238 @@ final class AntigravityOpenToolCallTests: XCTestCase {
         )
     }
 
+    func testNativePromptOpensWithoutDecisionAndClosesOnAnswer() throws {
+        let state = appStateReadingNothing()
+        try openQuietToolCall(in: state, step: 6)
+        state.applyAntigravityToolCallState(.waitingForUser(step: 6), sessionId: sessionId)
+        XCTAssertEqual(state.surface, .approvalCard(sessionId: sessionId))
+        XCTAssertTrue(state.permissionQueue.isEmpty)
+        XCTAssertEqual(state.performCardShortcut(.approve), .ignored)
+        XCTAssertEqual(state.performCardShortcut(.deny), .ignored)
+        XCTAssertEqual(state.surface, .approvalCard(sessionId: sessionId))
+        state.applyAntigravityToolCallState(.running, sessionId: sessionId)
+        XCTAssertEqual(state.surface, .collapsed)
+    }
+
+    func testSuccessfulStepWithoutPostHookClosesThePrompt() async throws {
+        let state = appStateReadingNothing()
+        try openQuietToolCall(in: state, step: 6)
+        state.applyAntigravityToolCallState(.waitingForUser(step: 6), sessionId: sessionId)
+        state.storeReaders.antigravitySteps = { _, _ in .init(statuses: [6: 3], lastStepIndex: 7) }
+        state.checkAntigravityOpenToolCalls()
+        await waitUntil("completed tool left a prompt on screen") { state.surface == .collapsed }
+        XCTAssertFalse(state.showsAntigravityPrompt(sessionId))
+    }
+
+    func testHidingDoesNotAnswerOrReopenTheSamePrompt() throws {
+        let state = appStateReadingNothing()
+        try openQuietToolCall(in: state, step: 6)
+        state.applyAntigravityToolCallState(.waitingForUser(step: 6), sessionId: sessionId)
+        state.dismissAntigravityCard(sessionId)
+        state.applyAntigravityToolCallState(.waitingForUser(step: 6), sessionId: sessionId)
+        XCTAssertEqual(state.surface, .collapsed)
+        XCTAssertTrue(state.showsAntigravityPrompt(sessionId))
+        state.applyAntigravityToolCallState(.turnCut, sessionId: sessionId)
+        XCTAssertFalse(state.showsAntigravityPrompt(sessionId))
+    }
+
+    func testPromptRespectsOpenListAndClosesAfterPostToolUse() throws {
+        let state = appStateReadingNothing()
+        try openQuietToolCall(in: state, step: 6)
+        state.surface = .sessionList
+        state.applyAntigravityToolCallState(.waitingForUser(step: 6), sessionId: sessionId)
+        XCTAssertEqual(state.surface, .sessionList)
+        state.surface = .approvalCard(sessionId: sessionId)
+        state.handleEvent(try agyEvent("PostToolUse", step: 6))
+        XCTAssertEqual(state.surface, .collapsed)
+    }
+
+    func testRestoreOnlyLatestConfirmedPrompt() async throws {
+        let state = appStateReadingNothing()
+        let path = try makeConversationDatabase(steps: [(4, 9), (5, 3), (6, 9)])
+        let last = try XCTUnwrap(AntigravityStepReader.read(databasePath: path, steps: []))
+        XCTAssertEqual(last.statuses, [6: 9])
+        state.storeReaders.antigravitySteps = { _, _ in last }
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.transcriptPath = dir.path + "/antigravity/brain/\(sessionId)/.system_generated/logs/transcript_full.jsonl"
+        state.sessions[sessionId] = session
+        state.restoreAntigravityPrompt(sessionId: sessionId, session: session)
+        await waitUntil("missing restored approval") { state.surface == .approvalCard(sessionId: self.sessionId) }
+        XCTAssertEqual(state.antigravityPromptSteps[sessionId], 6)
+        state.removeSession(sessionId)
+        XCTAssertEqual(state.surface, .collapsed)
+    }
+
+    func testNativeApprovalRequiresExactDesktopConversationAndCurrentStep() throws {
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.status = .waitingApproval
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.transcriptPath = dir.path + "/.gemini/antigravity/brain/\(sessionId)/.system_generated/logs/transcript_full.jsonl"
+        let target = try XCTUnwrap(AntigravityApproval(sessionId: sessionId, step: 75, session: session, home: dir.path))
+        XCTAssertTrue(target.matchesConversation(try XCTUnwrap(URL(string: "http://127.0.0.1:1234/c/\(sessionId)?view=chat"))))
+        for path in ["http://localhost:1234/c/\(sessionId)", "http://127.0.0.1:1234/c/other?ref=\(sessionId)",
+                     "http://127.0.0.1:1234/c/\(sessionId)/other"] {
+            XCTAssertFalse(target.matchesConversation(try XCTUnwrap(URL(string: path))))
+        }
+        XCTAssertNil(AntigravityApproval(sessionId: UUID().uuidString, step: 75, session: session, home: dir.path))
+        session.status = .running
+        XCTAssertNil(AntigravityApproval(sessionId: sessionId, step: 75, session: session, home: dir.path))
+        let path = try makeConversationDatabase(steps: [(74, 3), (75, 9)])
+        try FileManager.default.createDirectory(at: URL(fileURLWithPath: target.databasePath).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(atPath: path, toPath: target.databasePath)
+        XCTAssertTrue(target.isCurrent())
+        XCTAssertNil(AntigravityStepReader.solePendingStep(databasePath: try makeConversationDatabase(steps: [(74, 9), (75, 9)])))
+        XCTAssertNil(AntigravityStepReader.solePendingStep(databasePath: try makeConversationDatabase(steps: [(74, 9), (75, 3)])))
+        XCTAssertNil(AntigravityStepReader.solePendingStep(databasePath: try makeConversationDatabase(steps: [(75, 7)])))
+    }
+
+    func testQuestionUsesNativeCheckedValuesAndRequiresOneAnswer() {
+        typealias Request = AntigravityApproval
+        XCTAssertEqual(Request.checkedOption([1, 0, 0], other: 0), .option(0))
+        XCTAssertEqual(Request.checkedOption([0, 0, 1], other: 0), .option(2))
+        for values: [Int?] in [[0, 0], [1, 1], [1, nil], [2, 1]] {
+            XCTAssertNil(Request.checkedOption(values, other: 0))
+        }
+        XCTAssertNil(Request.checkedOption([1, 0], other: 1))
+    }
+
+    func testQuestionSubmitsOnlyTheVerifiedChoice() throws {
+        typealias Request = AntigravityApproval
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.status = .waitingQuestion
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.transcriptPath = dir.path + "/.gemini/antigravity/brain/\(sessionId)/.system_generated/logs/transcript_full.jsonl"
+        let target = try XCTUnwrap(Request(sessionId: sessionId, step: 12, session: session, home: dir.path))
+        let prompt = try XCTUnwrap(Request.Prompt(target: target, title: "继续？",
+            radios: [("ask-opt-:r1:-1", "1 确认"), ("ask-opt-:r1:-2", "2 暂缓")],
+            otherID: "ask-opt-:r1:-__write_in__", submitLabel: "提交 ↵"))
+        XCTAssertEqual(prompt.options, ["确认", "暂缓"])
+        var selected: Request.Choice?
+        var submitted: [Request.Choice] = []
+        func read() -> Request.Controls? {
+            .init(prompt: prompt, selected: selected, submitEnabled: selected != nil,
+                  select: { selected = $0; return true },
+                  submit: { guard let selected else { return false }; submitted.append(selected); return true })
+        }
+        XCTAssertFalse(prompt.decide(.allowOnce, read: read, current: { true }))
+        XCTAssertFalse(prompt.decide(.option(2), read: read, current: { true }))
+        XCTAssertFalse(prompt.decide(.option(0), read: read, current: { selected == nil }))
+        XCTAssertTrue(prompt.decide(.option(1), read: read, current: { true }))
+        XCTAssertEqual(submitted, [.option(1)])
+
+        var presses = 0
+        var reads = 0
+        func delayedRead() -> Request.Controls? {
+            reads += 1
+            return .init(prompt: prompt, selected: reads < 3 ? nil : .option(0),
+                         submitEnabled: reads >= 4,
+                         select: { _ in presses += 1; return true },
+                         submit: { submitted.append(.option(0)); return true })
+        }
+        XCTAssertTrue(prompt.decide(.option(0), read: delayedRead, current: { true }))
+        XCTAssertEqual(presses, 1)
+        XCTAssertEqual(submitted, [.option(1), .option(0)])
+    }
+
+    func testNativeDecisionRechecksSelectionIdentityAndStatusBeforeSubmission() throws {
+        typealias Request = AntigravityApproval
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.status = .waitingApproval
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.transcriptPath = dir.path + "/.gemini/antigravity/brain/\(sessionId)/.system_generated/logs/transcript_full.jsonl"
+        let target = try XCTUnwrap(Request(sessionId: sessionId, step: 165, session: session, home: dir.path))
+        func make(_ id: String, yes: String = "1 Yes, allow this time") -> Request.Prompt? {
+            .init(target: target, title: "Allow running update_focus?", yesID: "ask-opt-:\(id):-1",
+                  noID: "ask-opt-:\(id):-__write_in__", yesLabel: yes,
+                  noLabel: "2 No (tell the agent what to do instead) 录制语音备忘录", submitLabel: "提交 ↵")
+        }
+        XCTAssertNil(make("r1", yes: "1 Yes, always allow"))
+        let prompt = try XCTUnwrap(make("r1"))
+        let replacement = try XCTUnwrap(make("r2"))
+        var selected: Request.Choice? = .allowOnce
+        var submitted: [Request.Choice] = []
+        var changeWorks = true
+        var enabled = true
+        var current = true
+        var shown = prompt
+        func read() -> Request.Controls? {
+            .init(prompt: shown, selected: selected, submitEnabled: enabled, select: {
+                if changeWorks { selected = $0 }
+                return true
+            }, submit: {
+                if let selected { submitted.append(selected) }
+                return true
+            })
+        }
+        XCTAssertTrue(prompt.decide(.allowOnce, read: read, current: { current }))
+        XCTAssertTrue(prompt.decide(.deny, read: read, current: { current }))
+        changeWorks = false
+        XCTAssertFalse(prompt.decide(.allowOnce, read: read, current: { current }))
+        enabled = false
+        XCTAssertFalse(prompt.decide(.deny, read: read, current: { current }))
+        enabled = true
+        XCTAssertFalse(prompt.decide(.deny, read: { defer { shown = replacement }; return read() }, current: { current }))
+        shown = prompt
+        XCTAssertFalse(prompt.decide(.deny, read: read, current: { defer { current = false }; return current }))
+        XCTAssertEqual(submitted, [.allowOnce, .deny])
+        let queued = try makeConversationDatabase(steps: [(165, 9), (166, 1), (167, 1)])
+        XCTAssertEqual(AntigravityStepReader.solePendingStep(databasePath: queued), 165)
+        XCTAssertEqual(AntigravityStepReader.read(databasePath: queued, steps: [])?.statuses, [165: 9])
+    }
+
+    func testInspectionRecoversWhenNativeControlsAppearAfterCard() async throws {
+        typealias Request = AntigravityApproval
+        var session = SessionSnapshot()
+        session.source = "google-antigravity"
+        session.status = .waitingApproval
+        session.termBundleId = TerminalActivator.antigravityBundleId
+        session.transcriptPath = dir.path + "/.gemini/antigravity/brain/\(sessionId)/.system_generated/logs/transcript_full.jsonl"
+        let target = try XCTUnwrap(Request(sessionId: sessionId, step: 204, session: session, home: dir.path))
+        let prompt = try XCTUnwrap(Request.Prompt(target: target, title: "Allow running update_focus?",
+            yesID: "ask-opt-:r1bf:-1", noID: "ask-opt-:r1bf:-__write_in__",
+            yesLabel: "1 Yes, allow this time", noLabel: "2 No (tell the agent what to do instead)", submitLabel: "提交 ↵"))
+        let phase = StepStatusBox(0)
+        var observations: [Request.Inspection] = []
+        await Request.observe(inspect: {
+            defer { phase.value += 1 }
+            return phase.value < 2 ? .notVisible : .ready(prompt)
+        }, delay: .milliseconds(1)) { observations.append($0) }
+        XCTAssertEqual(observations, [.notVisible, .ready(prompt)])
+        XCTAssertEqual(phase.value, 3)
+    }
+
+    func testQuestionUsesQuestionCardAndIgnoresApprovalShortcuts() throws {
+        let state = appStateReadingNothing()
+        let args: [String: Any] = ["questions": [["is_multi_select": false, "question": "继续？", "options": ["确认", "暂缓"]]]]
+        state.handleEvent(try agyEvent("PreToolUse", step: 12, tool: "ask_question", args: args))
+        state.applyAntigravityToolCallState(.waitingForUser(step: 12), sessionId: sessionId)
+        XCTAssertEqual(state.sessions[sessionId]?.status, .waitingQuestion)
+        XCTAssertEqual(state.surface, .questionCard(sessionId: sessionId))
+        XCTAssertEqual(state.displayOnlyWaitKind(forSession: sessionId), .question)
+        XCTAssertEqual(state.antigravityOpenToolCalls[sessionId]?[12]?.questions.first?.options, ["确认", "暂缓"])
+        XCTAssertTrue(state.permissionQueue.isEmpty)
+        XCTAssertEqual(state.performCardShortcut(.approve), .ignored)
+        XCTAssertEqual(state.performCardShortcut(.deny), .ignored)
+        state.handleEvent(try agyEvent("PostToolUse", step: 12, tool: "ask_question"))
+        XCTAssertEqual(state.surface, .collapsed)
+    }
+
+    func testRestoredQuestionRequiresAdjacentStepAndSingleChoice() throws {
+        let file = dir.appendingPathComponent("question.jsonl")
+        let row = #"{"step_index":11,"tool_calls":[{"name":"ask_question","args":{"questions":[{"question":"继续？","is_multi_select":false,"options":["确认","暂缓"]}]}}]}"#
+        try Data(row.utf8).write(to: file)
+        let call = try XCTUnwrap(AntigravityOpenToolCall.restoredQuestion(path: file.path, step: 12))
+        XCTAssertTrue(call.singleChoice)
+        XCTAssertEqual(call.questions.first?.question, "继续？")
+        XCTAssertNil(AntigravityOpenToolCall.restoredQuestion(path: file.path, step: 13))
+        XCTAssertFalse(AntigravityOpenToolCall.question(["questions": [["question":"继续？", "is_multi_select":true]]]).singleChoice)
+    }
+
     // MARK: - Helpers
 
     /// Readers that find nothing, so a test only exercises the one it installs.

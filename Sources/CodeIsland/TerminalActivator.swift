@@ -107,9 +107,11 @@ struct TerminalActivator {
     /// Bundle IDs of apps that have both APP and CLI modes.
     /// When termBundleId matches, bring that app to front;
     /// otherwise fall through to terminal tab-matching.
+    static let antigravityBundleId = "com.google.antigravity"
     private static let nativeAppBundles: [String: String] = [
         "com.openai.codex": "Codex",
         GeminiDesktop.bundleID: "Gemini",
+        antigravityBundleId: "Antigravity",
         "com.todesktop.230313mzl4w4u92": "Cursor",
         "com.trae.app": "Trae",
         "cn.trae.app": "Trae CN",

@@ -2,26 +2,11 @@ import Foundation
 
 /// How CodeIsland answers Google Antigravity's (`agy`) `PreToolUse` hook (#339).
 ///
-/// Antigravity runs `PreToolUse` synchronously before every tool call and reads a
-/// decision from stdout (https://antigravity.google/docs/hooks):
-/// `allow | deny | ask | force_ask | deny_unless_prior_grant`. In practice the
-/// hook is a restriction layer only — `deny` is honoured, but `allow` never
-/// satisfies Antigravity's own permission check, so an ungranted call still
-/// raises the native prompt (google-antigravity/antigravity-cli#1053, #1059).
-/// And the gate fails closed: empty stdout, `{}`, a non-zero exit or a timeout
-/// all refuse the tool call (manaflow-ai/cmux#5358).
-///
-/// Holding the hook open for an island card therefore added a second approval
-/// in front of every tool call — including reads Antigravity runs silently —
-/// whose Allow button could not approve anything. The island now only
-/// observes: it answers `ask` straight away, which hands the call back to
-/// Antigravity's own permission engine (grants, presets and "Always Allow"
-/// still apply), and shows the tool as running.
-///
-/// `ask` rather than `allow` on purpose: `allow` is documented as
-/// "automatically allows the tool execution", so the day Antigravity starts
-/// honouring it an observer that says `allow` would silently switch off every
-/// native prompt the user relies on.
+/// PreToolUse runs before normal permission checks, including for calls
+/// that need no prompt. Hand the decision back immediately. The later
+/// display-only card observes a native wait and cannot answer that hook.
+/// Never send auto_approve from this observer.
+/// https://antigravity.google/docs/hooks/
 public enum AntigravityHookContract {
     /// `PreToolUse` stdout that leaves the decision to Antigravity itself.
     public static let deferToNativePermission = #"{"decision":"ask"}"#
@@ -41,7 +26,10 @@ public enum AntigravityHookContract {
 
     /// What the bridge must print for this hook invocation before anything
     /// else can exit it, or nil when the invocation owes Antigravity nothing.
-    public static func hookStdout(source: String?, eventName: String?) -> String? {
-        isAntigravityPreToolUse(source: source, eventName: eventName) ? deferToNativePermission : nil
+    public static func hookStdout(source: String?, eventName: String?, toolName: String? = nil) -> String? {
+        guard isAntigravityPreToolUse(source: source, eventName: eventName) else { return nil }
+        // A questionnaire already owns the interaction. "allow" continues
+        // through ordinary checks without requesting another permission UI.
+        return toolName == "ask_question" ? #"{"decision":"allow"}"# : deferToNativePermission
     }
 }

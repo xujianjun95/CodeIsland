@@ -11,6 +11,14 @@ enum AppVersion {
     }
 }
 
+enum FloatingIslandHeight {
+    static let range = 24.0...60.0
+    static func normalized(_ value: Double) -> Double {
+        guard value.isFinite else { return SettingsDefaults.floatingIslandHeight }
+        return min(range.upperBound, max(range.lowerBound, value.rounded()))
+    }
+}
+
 enum NotchHeightMode: String, CaseIterable {
     case matchNotch = "matchNotch"
     case matchMenuBar = "matchMenuBar"
@@ -136,6 +144,8 @@ enum SettingsKey {
     static let showSessionDots = "showSessionDots"
 
     // Island collapsed width scale (percentage: 50–150, default 100)
+    static let floatingIsland = "floatingIsland"
+    static let floatingIslandHeight = "floatingIslandHeight"
     static let collapsedWidthScale = "collapsedWidthScale"
 
     // Default mascot source when no sessions exist (falls back to this instead of always "claude")
@@ -257,6 +267,8 @@ struct SettingsDefaults {
 
     static let showSessionDots = false
 
+    static let floatingIsland = false
+    static let floatingIslandHeight = 32.0
     static let collapsedWidthScale = 100  // percentage
 
     static let defaultSource = "claude"
@@ -366,6 +378,8 @@ class SettingsManager {
             SettingsKey.sessionGroupingMode: SettingsDefaults.sessionGroupingMode,
             SettingsKey.showToolStatus: SettingsDefaults.showToolStatus,
             SettingsKey.showSessionDots: SettingsDefaults.showSessionDots,
+            SettingsKey.floatingIsland: SettingsDefaults.floatingIsland,
+            SettingsKey.floatingIslandHeight: SettingsDefaults.floatingIslandHeight,
             SettingsKey.collapsedWidthScale: SettingsDefaults.collapsedWidthScale,
             SettingsKey.esp32BridgeEnabled: SettingsDefaults.esp32BridgeEnabled,
             SettingsKey.esp32HeartbeatSeconds: SettingsDefaults.esp32HeartbeatSeconds,
@@ -498,6 +512,8 @@ class SettingsManager {
         get { defaults.bool(forKey: SettingsKey.showAgentDetails) }
         set { defaults.set(newValue, forKey: SettingsKey.showAgentDetails) }
     }
+
+    var floatingIsland: Bool { defaults.bool(forKey: SettingsKey.floatingIsland) }
 
     var notchHeightMode: NotchHeightMode {
         get {

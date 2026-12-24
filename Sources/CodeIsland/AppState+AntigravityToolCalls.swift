@@ -6,6 +6,37 @@ import CodeIslandCore
 struct AntigravityOpenToolCall: Equatable {
     var tool: String?
     var description: String?
+    var questions: [PushQuestionItem] = []
+    var singleChoice = false
+
+    static func question(_ args: [String: Any]?) -> Self {
+        let raw = args?["questions"] as? [[String: Any]] ?? []
+        let items: [PushQuestionItem] = raw.compactMap {
+            guard let text = $0["question"] as? String, !text.isEmpty else { return nil }
+            return PushQuestionItem(question: text, options: $0["options"] as? [String] ?? [])
+        }
+        return Self(tool: "ask_question", description: items.first?.question, questions: items,
+                    singleChoice: raw.count == 1 && raw.first?["is_multi_select"] as? Bool == false)
+    }
+
+    // On relaunch only use the immediately preceding, unambiguous tool call.
+    static func restoredQuestion(path: String?, step: Int) -> Self? {
+        guard let path, let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd() else { return nil }
+        let limit: UInt64 = 128 * 1024
+        do { try file.seek(toOffset: size > limit ? size - limit : 0) } catch { return nil }
+        guard let data = try? file.read(upToCount: Int(limit)) else { return nil }
+        for line in data.split(separator: 10).reversed() {
+            guard let row = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let index = row["step_index"] as? Int else { continue }
+            if index < step - 1 { break }
+            guard index == step - 1, let calls = row["tool_calls"] as? [[String: Any]],
+                  calls.count == 1, calls[0]["name"] as? String == "ask_question" else { continue }
+            return .question(calls[0]["args"] as? [String: Any])
+        }
+        return nil
+    }
 }
 
 /// The last read of a card's conversation store that landed: the store's
@@ -34,6 +65,51 @@ extension AppState {
     /// asked: a `PostToolUse` is usually a moment behind its step ending.
     nonisolated static let antigravityToolCallSettleTime: TimeInterval = 3
 
+    func showsAntigravityPrompt(_ id: String) -> Bool {
+        antigravityPromptSteps[id] != nil && displayOnlyWaitKind(forSession: id) != nil
+    }
+
+    func antigravitySurface(_ id: String) -> IslandSurface {
+        sessions[id]?.status == .waitingQuestion ? .questionCard(sessionId: id) : .approvalCard(sessionId: id)
+    }
+
+    func expandsAntigravityPrompt(_ id: String) -> Bool {
+        sessions[id]?.status == .waitingQuestion ? Self.autoExpandOnQuestion() : Self.autoExpandOnPermission()
+    }
+
+    func dismissAntigravityCard(_ id: String) {
+        guard surface == antigravitySurface(id), showsAntigravityPrompt(id) else { return }
+        surface = .collapsed
+        showNextPending()
+    }
+
+    // Restoring a session does not replay PreToolUse. Only revive a prompt
+    // confirmed at the tip of this conversation, never a saved approval.
+    func restoreAntigravityPrompt(sessionId: String, session: SessionSnapshot) {
+        guard Self.isAntigravityCard(session), !session.isRemote,
+              let path = AntigravityToolCallStore.databasePath(transcriptPath: session.transcriptPath,
+                                                               conversationId: sessionId) else { return }
+        let read = storeReaders.antigravitySteps
+        Task { [weak self] in
+            let (result, question) = await Task.detached(priority: .utility) {
+                let result = read(path, [])
+                let question = result?.lastStepIndex.flatMap { step -> AntigravityOpenToolCall? in
+                    guard result?.statuses[step] == AntigravityToolCallStore.waitingStatus else { return nil }
+                    return AntigravityOpenToolCall.restoredQuestion(path: session.transcriptPath, step: step)
+                }
+                return (result, question)
+            }.value
+            guard let self, let result, let step = result.lastStepIndex,
+                  AntigravityToolCallStore.state(openSteps: [step], steps: result) == .waitingForUser(step: step),
+                  self.sessions[sessionId]?.lastActivity == session.lastActivity,
+                  self.sessions[sessionId]?.status == .idle,
+                  self.antigravityOpenToolCalls[sessionId] == nil else { return }
+            self.antigravityOpenToolCalls[sessionId] = [step: question ?? .init(tool: nil, description: nil)]
+            self.sessions[sessionId]?.status = .running
+            self.applyAntigravityToolCallState(.waitingForUser(step: step), sessionId: sessionId)
+        }
+    }
+
     /// Keep the calls `PreToolUse` opened until a hook closes them.
     func noteAntigravityToolCall(_ event: HookEvent, normalizedEventName: String, sessionId: String) {
         switch normalizedEventName {
@@ -41,7 +117,8 @@ extension AppState {
             guard let step = Self.antigravityStepIndex(of: event),
                   let session = sessions[sessionId],
                   Self.isAntigravityCard(session) else { return }
-            antigravityOpenToolCalls[sessionId, default: [:]][step] = AntigravityOpenToolCall(
+            antigravityOpenToolCalls[sessionId, default: [:]][step] = event.toolName == "ask_question"
+                ? .question(event.toolInput) : AntigravityOpenToolCall(
                 tool: event.activityLabel,
                 description: event.toolDescription
             )
@@ -132,10 +209,15 @@ extension AppState {
                 self.antigravityStoreReads[sessionId] = stamp.map {
                     AntigravityStoreRead(stamp: $0, lastActivity: lastActivity, openSteps: openSteps)
                 }
-                self.applyAntigravityToolCallState(
-                    AntigravityToolCallStore.state(openSteps: openSteps, steps: steps),
-                    sessionId: sessionId
-                )
+                let state = AntigravityToolCallStore.state(openSteps: openSteps, steps: steps)
+                // A completed step no longer needs approval, even if PostToolUse
+                // did not reach the island during a restart.
+                if state == .unknown, let prompt = self.antigravityPromptSteps[sessionId],
+                   steps.finishedSuccessfully(prompt) {
+                    self.applyAntigravityToolCallState(.running, sessionId: sessionId)
+                } else {
+                    self.applyAntigravityToolCallState(state, sessionId: sessionId)
+                }
             }
         }
     }
@@ -145,15 +227,16 @@ extension AppState {
         let waitBefore = displayOnlyWaitKind(forSession: sessionId)
         switch state {
         case .waitingForUser(let step):
-            let showsThisPrompt = waitBefore == .approval && antigravityPromptSteps[sessionId] == step
+            let showsThisPrompt = waitBefore != nil && antigravityPromptSteps[sessionId] == step
             let mayShowIt = snapshot.status == .running || snapshot.status == .processing
-                || waitBefore == .approval
+                || waitBefore != nil
             guard mayShowIt, !showsThisPrompt else { return }
             // With several calls open the card shows the newest; the prompt
             // is about this one. A prompt answered while another call still
             // has to be asked about hands the card on to that one.
             let call = antigravityOpenToolCalls[sessionId]?[step]
-            snapshot.status = .waitingApproval
+            let isQuestion = call?.tool == "ask_question"
+            snapshot.status = isQuestion ? .waitingQuestion : .waitingApproval
             if let call {
                 snapshot.currentTool = call.tool
                 snapshot.toolDescription = call.description
@@ -163,16 +246,22 @@ extension AppState {
             noteDisplayOnlyWait(
                 sessionId: sessionId,
                 was: waitBefore,
-                asking: .permission(tool: call?.tool, detail: call?.description),
+                asking: isQuestion ? .question(items: call?.questions ?? [], isSecret: false)
+                                   : .permission(tool: call?.tool, detail: call?.description),
                 announce: true
             )
+            if surface != .sessionList, surface != antigravitySurface(sessionId),
+               !pendingAntigravityCards.contains(sessionId), expandsAntigravityPrompt(sessionId) {
+                pendingAntigravityCards.append(sessionId)
+                if surface.approvalSessionId == nil && surface.questionSessionId == nil { showNextPending() }
+            }
             if waitBefore == nil {
                 attend(.requestRaisedElsewhere, sessionId: sessionId)
             }
         case .running:
             // Allowed in Antigravity, and the tool is at work: its
             // `PostToolUse` only comes when it is done.
-            guard waitBefore == .approval, antigravityPromptSteps[sessionId] != nil else { return }
+            guard waitBefore != nil, antigravityPromptSteps[sessionId] != nil else { return }
             snapshot.status = .running
             sessions[sessionId] = snapshot
             antigravityPromptSteps.removeValue(forKey: sessionId)

@@ -39,11 +39,17 @@ public enum AntigravityToolCallStore {
         static let done = 3
     }
 
+    public static var waitingStatus: Int { StepStatus.waitingForUser }
+
     /// The rows read for one check: the status of each step asked for that
     /// the store has, and the index of the trajectory's last step.
     public struct Steps: Equatable, Sendable {
         public var statuses: [Int: Int]
         public var lastStepIndex: Int?
+
+        public func finishedSuccessfully(_ step: Int) -> Bool {
+            statuses[step] == StepStatus.done
+        }
 
         public init(statuses: [Int: Int], lastStepIndex: Int?) {
             self.statuses = statuses
